@@ -1,0 +1,13 @@
+# Adapted from the team's fomm_conference app (D:\FYP\FOMM\fomm_conference).
+# The SemFace conference app (laptop side). Exact install steps: setup/app.md.
+numpy>=1.26
+opencv-python>=4.10      # camera, video files, JPEG; 4.10+ works with numpy 2
+aiortc>=1.9.0            # WebRTC datachannels (pulls in av, cryptography, aioice)
+aiohttp>=3.9             # signaling server/client, relay WebSocket
+PySide6>=6.6             # lobby + call window
+sounddevice>=0.4.6       # mic and speaker
+PyOgg==0.6.14a1          # Opus for the voice path; bundles libopus on Windows
+soxr>=0.3.7              # streaming mic resampler
+# Tracker and neural renderers have their own requirements:
+#   mediapipe            (semface/tracker, --tracker mediapipe, the default)
+#   torch + model deps   (semface/render, --renderer gagavatar | lam)

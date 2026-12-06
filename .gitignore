@@ -1,0 +1,40 @@
+# environments
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# large or downloaded things
+third_party/
+checkpoints/
+weights/*
+# our own fitted ARKit->FLAME map is small (26 KB) and is the renderer default: keep it
+!weights/arkit_to_flame/
+weights/arkit_to_flame/*
+!weights/arkit_to_flame/gagavatar_synth.npz
+# top-level data/ only (train/data/ is code)
+/data/
+06.12.2026/
+datasets/
+!baselines/datasets/
+outputs/
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.onnx
+*.engine
+*.task
+
+# media produced by runs
+*.mp4
+*.y4m
+*.yuv
+*.wav
+!tests/fixtures/**
+
+# secrets / keys
+*.pem
+*_key
+id_*

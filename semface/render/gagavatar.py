@@ -1,0 +1,441 @@
+"""GAGAvatar (NeurIPS'24, github.com/xg-chu/GAGAvatar) as a SemFace renderer.
+
+Pipeline (upstream code, imported lazily from ``third_party/GAGAvatar``):
+  build:  reference RGB -> GAGAvatar_track (VGGHead crop to 512, StyleMatte
+          matting to a black background, EMICA FLAME codes, 300 Adam steps of
+          camera fitting) -> shape code (300) + camera (3x4) + 512 crop
+          -> DINOv2 + Gaussian generators -> cached Gaussians (5023 FLAME-bound
+          + 2 x 296^2 plane Gaussians, 32-channel features). Done once.
+  render: FLAME(shape, expression 100, jaw 3, eye 6) -> 5023 vertices; head
+          rotation goes into the camera (as upstream's runtime.py does);
+          32-channel Gaussian splat at 512 (render_features) -> refiner
+          (refine) -> RGB 512. The refiner is upstream's StyleUNet (48.7 M
+          params, 78 ms on the RTX 2050), or with ``refiner_ckpt`` our
+          distilled FastRefiner (semface/render/fast_refiner.py, train/refiner).
+
+Output: RGB uint8 512x512, black background, no alpha channel.
+Needs: diff_gaussian_rasterization_32d (CUDA extension; build it, see
+setup/renderer.md). pytorch3d is only needed for the tracker; if it is missing
+the render path uses semface/render/_p3d_shim.py.
+"""
+from __future__ import annotations
+
+import hashlib
+import logging
+import time
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterator, Mapping, Optional
+
+import numpy as np
+
+from semface.code.semantic_code import SemanticCode
+
+from .base import (CACHE_DIR, THIRD_PARTY, Avatar, RendererUnavailable, add_to_sys_path,
+                   as_rgb_uint8, code_to_flame, head_rotation, load_arkit_to_flame,
+                   normalize_flame_params)
+
+log = logging.getLogger(__name__)
+
+N_FLAME_VERTS = 5023
+FOCAL = 12.0                 # GAGAvatar's normalised focal length
+PLANE_SIZE = 296             # plane Gaussians per side (runtime default)
+FLAME_SCALE = 5.0
+
+
+@dataclass
+class GAGAvatarConfig:
+    repo_dir: Path = THIRD_PARTY / "GAGAvatar"
+    model_path: Optional[Path] = None          # default <repo>/assets/GAGAvatar.pt
+    flame_path: Optional[Path] = None          # default <repo>/assets/FLAME_with_eye.pt
+    device: str = "cuda"
+    fp16: bool = False                         # StyleUNet refiner under fp16 autocast
+    channels_last: bool = False                # refiner in channels_last memory format
+    compile: bool = False                      # torch.compile the refiner (needs Triton)
+    track_cache: Optional[Path] = CACHE_DIR / "gagavatar_track.pt"   # None = no cache
+    matting: bool = True                       # matte the reference (upstream default)
+    keep_tracker: bool = False                 # False frees the tracker's VRAM after build
+    forehead_smoothing: float = 0.0            # upstream ARTalk runtime uses 0.98 (EMA)
+    skip_perceptual_loss: bool = True          # don't build training-only VGG-Face/AlexNet
+    arkit_map: Optional[Path] = None           # fitted ARKit->FLAME map (ArkitToFlame.load)
+    # Distilled fast refiner (train/refiner -> weights/refiner/student.pt). None
+    # keeps GAGAvatar's own StyleUNet. The student always runs in fp16: it was
+    # sized for fp16 and the target is a TensorRT fp16 engine.
+    refiner_ckpt: Optional[Path] = None
+    # Replay the student refiner as a CUDA graph (removes per-kernel launch
+    # overhead; the splat cannot be captured, its buffers vary per frame).
+    refiner_cuda_graph: bool = False
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+class GAGAvatarRenderer:
+    name = "gagavatar"
+    size = 512
+
+    def __init__(self, config: Optional[GAGAvatarConfig] = None, **kwargs: Any) -> None:
+        self.cfg = config or GAGAvatarConfig(**kwargs)
+        self.cfg.repo_dir = Path(self.cfg.repo_dir)
+        self._loaded = False
+        self._tracker = None
+        self._mapping = None
+        self.student = None                    # FastRefiner when cfg.refiner_ckpt is set
+        self._graph = None                     # (CUDAGraph, static input, static output)
+        self.p3d_mode = "?"
+
+    # ── loading (lazy) ───────────────────────────────────────────────────────
+
+    def load(self) -> None:
+        """Import the upstream repo, build the network and load weights."""
+        if self._loaded:
+            return
+        repo = self.cfg.repo_dir
+        if not (repo / "gagavatar" / "models").is_dir():
+            raise RendererUnavailable(
+                f"GAGAvatar repo not found at {repo}. Clone it with submodules "
+                "(setup/renderer.md, section 2).")
+        model_path = Path(self.cfg.model_path or repo / "assets" / "GAGAvatar.pt")
+        flame_path = Path(self.cfg.flame_path or repo / "assets" / "FLAME_with_eye.pt")
+        for p in (model_path, flame_path):
+            if not p.is_file():
+                raise RendererUnavailable(f"missing {p}; download the GAGAvatar assets "
+                                          "(setup/renderer.md, section 3).")
+        try:
+            import torch
+        except ImportError as exc:
+            raise RendererUnavailable("PyTorch is not installed") from exc
+        try:
+            import diff_gaussian_rasterization_32d  # noqa: F401
+        except ImportError as exc:
+            raise RendererUnavailable(
+                "diff_gaussian_rasterization_32d is not built; build xg-chu/"
+                "diff-gaussian-rasterization (setup/renderer.md, section 2)") from exc
+
+        add_to_sys_path(repo)
+        from ._p3d_shim import ensure_pytorch3d
+        self.p3d_mode = ensure_pytorch3d()
+        # importlib, not "import a.b.c as gm": upstream's models/__init__.py binds
+        # the name GAGAvatar to the class, which shadows the GAGAvatar subpackage.
+        import importlib
+        gm = importlib.import_module("gagavatar.models.GAGAvatar.models")
+        from gagavatar.libs.flame_model import FLAMEModel, FOREHEAD_VERTEX_INDICES
+        from gagavatar.libs.utils_renderer import render_gaussian
+        from gagavatar.runtime import build_points_planes, transform_emoca_to_p3d
+
+        self.torch = torch
+        self.device = torch.device(self.cfg.device if torch.cuda.is_available() else "cpu")
+        if self.device.type != "cuda":
+            raise RendererUnavailable("GAGAvatar's Gaussian rasterizer needs a CUDA GPU")
+        self._render_gaussian = render_gaussian
+        self._build_points_planes = build_points_planes
+        self._emoca_to_p3d = transform_emoca_to_p3d
+        self._forehead = FOREHEAD_VERTEX_INDICES
+
+        t0 = time.perf_counter()
+        ckpt = torch.load(model_path, map_location="cpu", weights_only=False)
+        state = ckpt.get("model", ckpt)
+        state = {k: v for k, v in state.items() if "percep_loss" not in k}
+        has_dino = any(k.startswith("base_model.dino_model.") for k in state)
+        # The checkpoint holds the (frozen) DINOv2 weights, so skip torch.hub's
+        # separate 330 MB weight download; torch.hub still fetches the code once.
+        with _patched(gm, "FacePerceptualLoss", _NoLoss, self.cfg.skip_perceptual_loss), \
+                _hub_without_weights(has_dino):
+            model = gm.GAGAvatar()
+        missing, _unexpected = model.load_state_dict(state, strict=False)
+        missing = [k for k in missing if "percep_loss" not in k]
+        if missing:
+            log.warning("GAGAvatar: %d weights missing from checkpoint, e.g. %s", len(missing), missing[:3])
+        del ckpt, state
+        model = model.to(self.device).eval()
+        if self.cfg.channels_last:
+            model.upsampler = model.upsampler.to(memory_format=torch.channels_last)
+        if self.cfg.compile:
+            model.upsampler = torch.compile(model.upsampler, mode="max-autotune")
+        self.model = model
+        self.flame = FLAMEModel(n_shape=300, n_exp=100, scale=FLAME_SCALE, no_lmks=True,
+                                model_path=str(flame_path)).to(self.device)
+        if self.cfg.refiner_ckpt is not None:
+            from .fast_refiner import load_student
+            ckpt = Path(self.cfg.refiner_ckpt)
+            if not ckpt.is_file():
+                raise RendererUnavailable(f"refiner checkpoint not found: {ckpt}")
+            self.student = load_student(ckpt, device=self.device, half=True)
+            log.info("GAGAvatar: using the distilled refiner %s", ckpt)
+        self.load_s = time.perf_counter() - t0
+        self._mapping, self.mapping_source = load_arkit_to_flame(self.cfg.arkit_map or _default_map())
+        self._loaded = True
+        log.info("GAGAvatar loaded in %.1f s (pytorch3d: %s)", self.load_s, self.p3d_mode)
+
+    # ── build ────────────────────────────────────────────────────────────────
+
+    def build(self, reference_frames: list[np.ndarray]) -> Avatar:
+        """Stage 1 uses the first reference frame only (multi-frame enrolment
+        is a stage-2 fine-tune)."""
+        if not reference_frames:
+            raise ValueError("no reference frames")
+        self.load()
+        t0 = time.perf_counter()
+        rgb = as_rgb_uint8(reference_frames[0])
+        tracked, track_s, cached = self.track(rgb)
+        avatar = self.build_from_tracked(tracked)
+        avatar.build_s = time.perf_counter() - t0
+        avatar.meta.update(track_s=track_s, track_cached=cached, n_reference=len(reference_frames))
+        return avatar
+
+    def track(self, rgb: np.ndarray) -> tuple[dict, float, bool]:
+        """Run GAGAvatar_track on one RGB image (cached by image hash).
+        Returns (tracked dict, seconds, came_from_cache)."""
+        key = track_cache_key(rgb)
+        cache = self._read_cache()
+        if key in cache:
+            return cache[key], 0.0, True
+        torch = self.torch
+        t0 = time.perf_counter()
+        if self._tracker is None:
+            from ._win_patches import apply_all
+            apply_all()
+            try:
+                from gagavatar.libs.GAGAvatar_track.engines import CoreEngine
+            except Exception as exc:
+                raise RendererUnavailable(
+                    "GAGAvatar_track could not be imported (needs the git submodule, its "
+                    "track_resources and the real pytorch3d; setup/renderer.md). You can "
+                    f"also pass a pre-tracked dict to build_from_tracked(). Cause: {exc!r}") from exc
+            self._tracker = CoreEngine(focal_length=FOCAL, device=str(self.device))
+        image = torch.from_numpy(rgb).permute(2, 0, 1).float().to(self.device)  # 0..255
+        result = self._tracker.track_image([image], ["ref"], if_matting=self.cfg.matting)
+        if not result:
+            raise ValueError("GAGAvatar_track found no face in the reference frame")
+        tracked = {k: np.asarray(v) for k, v in result["ref"].items() if k != "vis_image"}
+        if not self.cfg.keep_tracker:
+            self._tracker = None
+            torch.cuda.empty_cache()
+        cache[key] = tracked
+        self._write_cache(cache)
+        return tracked, time.perf_counter() - t0, False
+
+    def build_from_tracked(self, tracked: Mapping[str, Any]) -> Avatar:
+        """Build from a GAGAvatar_track result: needs 'image' (3x512x512 in
+        0..1), 'shapecode' (300) and 'transform_matrix' (3x4). Lets tracking
+        run elsewhere (e.g. on the server) and be sent in the lobby."""
+        self.load()
+        torch = self.torch
+        F = torch.nn.functional
+        t0 = time.perf_counter()
+        image = torch.as_tensor(np.asarray(tracked["image"]), dtype=torch.float32)
+        if image.shape[0] != 3:                      # accept HxWx3 too
+            image = image.permute(2, 0, 1)
+        if image.max() > 1.5:
+            image = image / 255.0
+        transform = torch.as_tensor(np.asarray(tracked["transform_matrix"]), dtype=torch.float32)
+        shape = torch.as_tensor(np.asarray(tracked["shapecode"]), dtype=torch.float32).reshape(1, 300)
+        planes = self._build_points_planes(PLANE_SIZE, transform)
+        batch = {
+            "f_image": F.interpolate(image[None], size=(518, 518), mode="bilinear",
+                                     align_corners=False, antialias=True).to(self.device),
+            "f_planes": {"plane_points": planes["plane_points"][None].to(self.device),
+                         "plane_dirs": planes["plane_dirs"][None].to(self.device)},
+            "t_points": torch.zeros(1, N_FLAME_VERTS, 3, device=self.device),
+        }
+        model = self.model
+        if hasattr(model, "_gs_params"):
+            del model._gs_params
+        with torch.no_grad():
+            model.forward_gaussians(batch)           # fills model._gs_params
+        gs = model._gs_params
+        del model._gs_params                         # keep per-avatar, not on the model
+        ref = (image.clamp(0, 1).permute(1, 2, 0).numpy() * 255).round().astype(np.uint8)
+        state = {
+            "gs": {k: v[:1].contiguous() for k, v in gs.items()},
+            "shape": shape.to(self.device),
+            "base_transform": transform[None].to(self.device),
+            "upper": None, "last": None,
+        }
+        n_gs = int(gs["xyz"].shape[1])
+        return Avatar(self.name, self.size, ref, state, time.perf_counter() - t0,
+                      meta={"n_gaussians": n_gs, "pytorch3d": self.p3d_mode})
+
+    # ── render ───────────────────────────────────────────────────────────────
+
+    def render(self, avatar: Avatar, code: SemanticCode) -> np.ndarray:
+        if code.no_face and avatar.state.get("last") is not None:
+            return avatar.state["last"]
+        self.load()
+        return self.render_flame(avatar, code_to_flame(code, self._mapping))
+
+    def render_flame(self, avatar: Avatar, flame_params: Mapping[str, Any]) -> np.ndarray:
+        img = self.render_flame_tensor(avatar, flame_params)
+        out = img.permute(1, 2, 0).mul(255).round().to(self.torch.uint8).cpu().numpy()
+        avatar.state["last"] = out
+        return out
+
+    def render_flame_tensor(self, avatar: Avatar, flame_params: Mapping[str, Any]):
+        """-> float tensor 3x512x512 in 0..1 on the GPU (no host copy)."""
+        raw = self.render_features(avatar, flame_params)
+        return self.refine(raw).float().clamp(0, 1)[0]
+
+    def render_features(self, avatar: Avatar, flame_params: Mapping[str, Any]):
+        """FLAME + Gaussian splat -> the refiner's input: float32
+        (1, 32, 512, 512) on the GPU. Channels 0-2 are a coarse RGB in 0..1
+        (black background), 3-31 learned features. Also the student's input
+        when distilling (train/refiner)."""
+        self.load()
+        torch = self.torch
+        dev = self.device
+        p = normalize_flame_params(flame_params)
+        st = avatar.state
+        with torch.no_grad():
+            exp = torch.from_numpy(p["expression"])[None].to(dev)
+            jaw = torch.from_numpy(p["jaw_pose"])[None].to(dev)
+            eye = torch.from_numpy(p["eye_pose"])[None].to(dev)
+            rot = torch.from_numpy(head_rotation(p))[None].to(dev)
+            # global rotation stays 0 in FLAME; it goes into the camera instead
+            pose = torch.cat([torch.zeros_like(jaw), jaw], dim=-1)
+            pts = self.flame(shape_params=st["shape"], pose_params=pose,
+                             expression_params=exp, eye_pose_params=eye).float()
+            a = self.cfg.forehead_smoothing
+            if a > 0:
+                fh = pts[:, self._forehead]
+                st["upper"] = fh if st["upper"] is None else a * st["upper"] + (1 - a) * fh
+                pts[:, self._forehead] = st["upper"]
+            cam = st["base_transform"].clone()
+            cam[:, :3, :3] = self._emoca_to_p3d(rot)[:, :3, :3]
+            gs = dict(st["gs"])
+            # One xyz buffer per avatar, overwritten in place each frame, instead
+            # of cloning all ~180k positions; the plane Gaussians never move.
+            # Safe because the rasterizer reads it on the same stream.
+            xyz = st.get("xyz_buf")
+            if xyz is None:
+                xyz = st["xyz_buf"] = gs["xyz"].clone()
+            xyz[:, :N_FLAME_VERTS] = pts
+            gs["xyz"] = xyz
+            return self._render_gaussian(gs_params=gs, cam_matrix=cam,
+                                         cam_params=self.model.cam_params)["images"]
+
+    def refine(self, raw):
+        """Feature image (B, 32, 512, 512) -> RGB (B, 3, 512, 512), about 0..1
+        (not clamped). The distilled student when one is loaded, else
+        GAGAvatar's StyleUNet (fp16 autocast if cfg.fp16)."""
+        self.load()
+        torch = self.torch
+        with torch.no_grad():
+            if self.student is not None:
+                if self.cfg.refiner_cuda_graph and raw.shape[0] == 1:
+                    return self._refine_graph(raw)
+                return self.student(raw.half())
+            if self.cfg.channels_last:
+                raw = raw.contiguous(memory_format=torch.channels_last)
+            amp = torch.autocast("cuda", dtype=torch.float16) if self.cfg.fp16 else nullcontext()
+            with amp:
+                return self.model.upsampler(raw)
+
+    def _refine_graph(self, raw):
+        """The student replayed as a CUDA graph on a static input buffer.
+        Captured on first use; the output buffer is reused, so copy it out
+        before the next call (render_flame does, via .float())."""
+        torch = self.torch
+        if self._graph is None:
+            static_in = raw.half().clone()
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):          # warm up cuDNN outside the capture
+                for _ in range(3):
+                    self.student(static_in)
+            torch.cuda.current_stream().wait_stream(side)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                static_out = self.student(static_in)
+            self._graph = (graph, static_in, static_out)
+        graph, static_in, static_out = self._graph
+        static_in.copy_(raw)
+        graph.replay()
+        return static_out
+
+    # ── tracking cache ───────────────────────────────────────────────────────
+
+    def _read_cache(self) -> dict:
+        path = self.cfg.track_cache
+        if path is None or not Path(path).is_file():
+            return {}
+        try:
+            return self.torch.load(path, map_location="cpu", weights_only=False)
+        except Exception as exc:
+            log.warning("ignoring unreadable track cache %s (%s)", path, exc)
+            return {}
+
+    def _write_cache(self, cache: dict) -> None:
+        path = self.cfg.track_cache
+        if path is None:
+            return
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.torch.save(cache, path)
+
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+
+def track_cache_key(rgb: np.ndarray) -> str:
+    """Key of a reference image in the tracking cache (outputs/cache). Shared
+    with train/refiner so it can reuse avatars tracked by the app or tools."""
+    rgb = np.ascontiguousarray(rgb)
+    return hashlib.sha1(rgb.tobytes() + str(rgb.shape).encode()).hexdigest()
+
+
+OWN_MAP = THIRD_PARTY.parent / "weights" / "arkit_to_flame" / "gagavatar_synth.npz"
+
+
+def _default_map() -> Optional[Path]:
+    """The ARKit->FLAME map used when none is given:
+    1. our own, fitted on GAGAvatar renders (tools/fit_map_synth.py), if present;
+    2. else PeizhiYan's MediaPipe->FLAME 2020 maps, if cloned (setup/README.md §6).
+       Right directions, but the mouth gain is far too low on this renderer.
+    A round trip (render, then re-track with MediaPipe) confirmed the pose
+    signs and left/right on 6 Dec 2026. Env var SEMFACE_ARKIT2FLAME or
+    arkit_map overrides this."""
+    import os
+    if os.environ.get("SEMFACE_ARKIT2FLAME"):
+        return None
+    if OWN_MAP.is_file():
+        return OWN_MAP
+    p = THIRD_PARTY / "mediapipe-blendshapes-to-flame" / "mappings"
+    return p if (p / "bs2exp.npy").is_file() else None
+
+
+class _NoLoss:
+    """Replaces GAGAvatar's training-only perceptual loss (which would download
+    VGG-Face from robots.ox.ac.uk and AlexNet at construction time)."""
+
+    def __new__(cls, *args: Any, **kwargs: Any):
+        import torch
+        return torch.nn.Identity()
+
+
+@contextmanager
+def _patched(module: Any, name: str, value: Any, enabled: bool) -> Iterator[None]:
+    if not enabled:
+        yield
+        return
+    old = getattr(module, name)
+    setattr(module, name, value)
+    try:
+        yield
+    finally:
+        setattr(module, name, old)
+
+
+@contextmanager
+def _hub_without_weights(enabled: bool) -> Iterator[None]:
+    import torch
+    if not enabled:
+        yield
+        return
+    original = torch.hub.load
+
+    def load(*args: Any, **kwargs: Any):
+        kwargs["pretrained"] = False
+        return original(*args, **kwargs)
+
+    torch.hub.load = load
+    try:
+        yield
+    finally:
+        torch.hub.load = original

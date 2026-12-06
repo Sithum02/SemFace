@@ -1,0 +1,433 @@
+"""Motion bundles: several consecutive motion packets in one datachannel message.
+
+Why bundle. A 74-byte motion packet sent alone over a WebRTC datachannel
+pays far more for the transport than for itself. aiortc puts every message in
+its own SCTP packet, DTLS record and UDP datagram, and the receiver answers
+every one with a SACK (see `datachannel_wire_bytes` for the byte count and the
+sources). At 25 codes/s that is ~34 kbps forward plus ~19 kbps of SACKs back,
+for ~15 kbps of packets. Sending N consecutive codes per message divides the
+per-message cost by N. The price is latency: the first code of a bundle waits
+for the other N-1 to be captured, (N-1) x 40 ms at 25 fps, and the receiver
+plays the bundle out at capture cadence, so every code is (N-1) x 40 ms later.
+
+Bundles wrap packets: decoding gives back the exact bytes of every packet
+(semface.code.packet format, unchanged), so the receiver handles a bundle and
+a single packet the same way after `split_message`.
+
+Bundle 'Q' (little-endian):
+
+    offset size field
+    0      1    magic b"Q"
+    1      1    version << 4 | mode    (version 1; mode 0 plain, 1 delta)
+    2      1    count N (1..255)
+    3      2    seq u16 of the first packet; packet k has seq + k (mod 2**16)
+    5      4    t_ms u32 of the first packet
+    9      ...  N entries, each:
+                  dt     varint (LEB128), t_ms minus the previous entry's t_ms
+                         (mod 2**32); absent in entry 0
+                  flags  u8, the packet's flags byte (code flags | bits << 4)
+                  n_res  u8, the packet's residual count
+                  body   - no face: nothing (the packet is header-only)
+                         - plain: the packet's bytes after its 10-byte header
+                         - delta: see below
+
+Delta mode. An entry is delta-coded when it has a face, the previous entry in
+the bundle has a face, and both use the same blend bit depth; otherwise its
+body is plain, so every bundle can be decoded on its own (the motion channel
+is lossy, so nothing may depend on an earlier message). A delta body holds
+the 6 pose and 52 blend integers of the packet minus those of the previous
+entry, zigzag-mapped and written as Exp-Golomb codes (order 3 for pose, 0 for
+blend), MSB first, padded to a whole byte; then the 2R residual bytes as they
+are. The orders were chosen on the real webcam codes in outputs/codes/: about
+18-23 bytes per delta entry against 64 plain (most blend channels do not move
+between frames, and a 0 costs one bit).
+"""
+from __future__ import annotations
+
+import struct
+from typing import Iterable, Optional, Sequence
+
+import numpy as np
+
+from .packet import HEADER_SIZE, N_BLEND, PACKET_MAGIC, _pack_bits, _unpack_bits, packet_size
+from .semantic_code import FLAG_NO_FACE
+
+BUNDLE_MAGIC = b"Q"
+BUNDLE_VERSION = 1
+MODE_PLAIN, MODE_DELTA = 0, 1
+MAX_BUNDLE = 255
+
+# The 'S' header the bundle rebuilds; bundles carry packet version 1 only.
+_PKT_HDR = struct.Struct("<cBHIBB")         # magic, version, seq, t_ms, flags, n_res
+_PKT_VERSION = 1
+_BUNDLE_HDR = struct.Struct("<cBBHI")       # magic, version|mode, count, seq0, t0
+BUNDLE_HEADER_SIZE = _BUNDLE_HDR.size       # 9
+
+N_POSE = 6
+POSE_EG_ORDER = 3       # head pose moves a few 0.01-degree / 1/16384 steps per frame
+BLEND_EG_ORDER = 0      # most blendshapes do not change between frames
+_MASK32 = 0xFFFFFFFF
+
+
+# ── transport overhead (what bundling saves) ─────────────────────────────────
+#
+# Bytes on the wire for one datachannel message of n bytes between two aiortc
+# peers, over IPv4:
+#   SCTP common header           12 B   RFC 4960 s3.1
+#   SCTP DATA chunk header       16 B   RFC 4960 s3.3.1; the chunk is padded to 4 B
+#   DTLS 1.2 record header       13 B   RFC 6347 s4.1
+#   AES-128-GCM nonce + tag   8 + 16 B  RFC 5288 s3 (aiortc offers
+#                                       ECDHE-ECDSA-AES128-GCM-SHA256 first)
+#   UDP header                    8 B   RFC 768
+#   IPv4 header                  20 B   RFC 791, no options (IPv6: 40 B)
+# aiortc sends one chunk per SCTP packet (RTCSctpTransport._send_chunk: "no
+# bundling for now") and answers every packet carrying DATA with a SACK at
+# once (RTCSctpTransport._handle_data -> _send_sack), so each message also
+# costs a SACK the other way: 12 + 16 (SACK chunk without gap blocks, RFC 4960
+# s3.3.4) + 37 + 28 = 93 B. Browsers delay SACKs (every second packet or
+# 200 ms) and bundle chunks, so this is the aiortc-to-aiortc figure. Ethernet
+# framing (38 B incl. preamble and gap) is not counted, as is usual for IP
+# bitrates. The app measures the DTLS-level bytes too (peer.py), which checks
+# this model.
+
+SCTP_COMMON_HEADER = 12
+SCTP_DATA_CHUNK_HEADER = 16
+SCTP_SACK_CHUNK = 16
+DTLS_RECORD_OVERHEAD = 13 + 8 + 16
+UDP_IPV4_HEADERS = 8 + 20
+
+
+def _pad4(n: int) -> int:
+    return (n + 3) & ~3
+
+
+def datachannel_dtls_bytes(message_len: int) -> int:
+    """UDP payload (DTLS record) bytes for one datachannel message."""
+    return SCTP_COMMON_HEADER + _pad4(SCTP_DATA_CHUNK_HEADER + message_len) + DTLS_RECORD_OVERHEAD
+
+
+def datachannel_wire_bytes(message_len: int) -> int:
+    """IPv4 bytes on the wire for one datachannel message (forward only)."""
+    return datachannel_dtls_bytes(message_len) + UDP_IPV4_HEADERS
+
+
+SACK_DTLS_BYTES = SCTP_COMMON_HEADER + SCTP_SACK_CHUNK + DTLS_RECORD_OVERHEAD    # 65
+SACK_WIRE_BYTES = SACK_DTLS_BYTES + UDP_IPV4_HEADERS                              # 93
+
+
+# ── bit-level helpers ────────────────────────────────────────────────────────
+
+class _BitWriter:
+    def __init__(self) -> None:
+        self.value = 0
+        self.nbits = 0
+
+    def write(self, value: int, nbits: int) -> None:
+        self.value = (self.value << nbits) | value
+        self.nbits += nbits
+
+    def eg(self, z: int, k: int) -> None:
+        """Exp-Golomb of order k for z >= 0."""
+        v = z + (1 << k)
+        n = v.bit_length()
+        self.write(0, n - 1 - k)
+        self.write(v, n)
+
+    def to_bytes(self) -> bytes:
+        pad = (-self.nbits) % 8
+        return (self.value << pad).to_bytes((self.nbits + pad) // 8, "big")
+
+
+class _BitReader:
+    def __init__(self, buf: bytes, offset: int) -> None:
+        self.buf = buf
+        self.start = offset
+        self.pos = offset * 8                       # absolute bit position
+
+    def bit(self) -> int:
+        byte = self.pos >> 3
+        if byte >= len(self.buf):
+            raise ValueError("bundle truncated inside a delta entry")
+        b = (self.buf[byte] >> (7 - (self.pos & 7))) & 1
+        self.pos += 1
+        return b
+
+    def bits(self, n: int) -> int:
+        v = 0
+        for _ in range(n):
+            v = (v << 1) | self.bit()
+        return v
+
+    def eg(self, k: int) -> int:
+        zeros = 0
+        while self.bit() == 0:
+            zeros += 1
+            if zeros > 32:
+                raise ValueError("corrupt Exp-Golomb code in bundle")
+        v = (1 << (zeros + k)) | self.bits(zeros + k)
+        return v - (1 << k)
+
+    def end(self) -> int:
+        """Byte offset after the entry (the bits are padded to a byte)."""
+        return (self.pos + 7) >> 3
+
+
+def _zigzag(d: int) -> int:
+    return 2 * d if d >= 0 else -2 * d - 1
+
+
+def _unzigzag(z: int) -> int:
+    return z >> 1 if z % 2 == 0 else -((z + 1) >> 1)
+
+
+def _write_varint(out: bytearray, v: int) -> None:
+    while v >= 0x80:
+        out.append((v & 0x7F) | 0x80)
+        v >>= 7
+    out.append(v)
+
+
+def _read_varint(buf: bytes, o: int) -> tuple[int, int]:
+    v = shift = 0
+    for _ in range(5):
+        if o >= len(buf):
+            raise ValueError("bundle truncated inside a varint")
+        b = buf[o]
+        o += 1
+        v |= (b & 0x7F) << shift
+        if b < 0x80:
+            return v, o
+        shift += 7
+    raise ValueError("varint too long in bundle")
+
+
+# ── one packet's fields ──────────────────────────────────────────────────────
+
+def _bits_of(flags_byte: int) -> int:
+    return (flags_byte >> 4) or 8
+
+
+def _split_packet(pkt: bytes) -> tuple[int, int, int, int, bytes]:
+    """(seq, t_ms, flags byte, n_res, body) of one motion packet, checked."""
+    if len(pkt) < HEADER_SIZE or pkt[:1] != PACKET_MAGIC:
+        raise ValueError("not a SemFace motion packet")
+    _, version, seq, t_ms, fbyte, n_res = _PKT_HDR.unpack_from(pkt, 0)
+    if version != _PKT_VERSION:
+        raise ValueError(f"bundles carry motion packet version {_PKT_VERSION}, not {version}")
+    no_face = bool(fbyte & FLAG_NO_FACE)
+    need = packet_size(_bits_of(fbyte), n_res, no_face)
+    if len(pkt) != need:
+        raise ValueError(f"motion packet is {len(pkt)} bytes, its header says {need}")
+    return seq, t_ms, fbyte, n_res, bytes(pkt[HEADER_SIZE:])
+
+
+def _body_ints(body: bytes, bits: int) -> tuple[list[int], list[int]]:
+    pose = np.frombuffer(body, "<i2", N_POSE, 0).astype(np.int64).tolist()
+    blend = _unpack_bits(body, 2 * N_POSE, N_BLEND, bits).astype(np.int64).tolist()
+    return pose, blend
+
+
+def _residual(body: bytes, bits: int) -> bytes:
+    return body[2 * N_POSE + (N_BLEND * bits + 7) // 8:]
+
+
+# ── bundle ───────────────────────────────────────────────────────────────────
+
+def encode_bundle(packets: Sequence[bytes], *, delta: bool = True) -> bytes:
+    """Consecutive motion packets (seq k+1 follows seq k) -> one 'Q' message.
+
+    Raises ValueError for an empty or too long list, a gap in the sequence
+    numbers, or a packet that is not a well-formed version-1 motion packet."""
+    if not 1 <= len(packets) <= MAX_BUNDLE:
+        raise ValueError(f"a bundle holds 1..{MAX_BUNDLE} packets, got {len(packets)}")
+    parts = [_split_packet(p) for p in packets]
+    seq0, t0 = parts[0][0], parts[0][1]
+    mode = MODE_DELTA if delta else MODE_PLAIN
+    out = bytearray(_BUNDLE_HDR.pack(BUNDLE_MAGIC, BUNDLE_VERSION << 4 | mode, len(parts), seq0, t0))
+    prev: Optional[tuple[int, list[int], list[int]]] = None     # (bits, pose, blend) of a face entry
+    prev_t = t0
+    for k, (seq, t_ms, fbyte, n_res, body) in enumerate(parts):
+        if seq != (seq0 + k) & 0xFFFF:
+            raise ValueError(f"packet {k} has seq {seq}, expected {(seq0 + k) & 0xFFFF}")
+        if k > 0:
+            _write_varint(out, (t_ms - prev_t) & _MASK32)
+        prev_t = t_ms
+        out += bytes((fbyte, n_res))
+        if fbyte & FLAG_NO_FACE:
+            prev = None
+            continue
+        bits = _bits_of(fbyte)
+        pose, blend = _body_ints(body, bits)
+        if mode == MODE_DELTA and prev is not None and prev[0] == bits:
+            w = _BitWriter()
+            for a, b in zip(pose, prev[1]):
+                w.eg(_zigzag(a - b), POSE_EG_ORDER)
+            for a, b in zip(blend, prev[2]):
+                w.eg(_zigzag(a - b), BLEND_EG_ORDER)
+            out += w.to_bytes()
+            out += _residual(body, bits)
+        else:
+            out += body
+        prev = (bits, pose, blend)
+    return bytes(out)
+
+
+def decode_bundle(buf: bytes) -> list[bytes]:
+    """'Q' message -> the motion packets it carries, byte for byte as sent.
+    Raises ValueError on anything malformed."""
+    buf = bytes(buf)
+    if len(buf) < BUNDLE_HEADER_SIZE or buf[:1] != BUNDLE_MAGIC:
+        raise ValueError("not a SemFace motion bundle")
+    _, vm, count, seq0, t0 = _BUNDLE_HDR.unpack_from(buf, 0)
+    version, mode = vm >> 4, vm & 0x0F
+    if version != BUNDLE_VERSION or mode not in (MODE_PLAIN, MODE_DELTA):
+        raise ValueError(f"unsupported bundle version {version} / mode {mode}")
+    if count == 0:
+        raise ValueError("empty bundle")
+    o = BUNDLE_HEADER_SIZE
+    packets: list[bytes] = []
+    prev: Optional[tuple[int, list[int], list[int]]] = None
+    t_ms = t0
+    for k in range(count):
+        if k > 0:
+            dt, o = _read_varint(buf, o)
+            t_ms = (t_ms + dt) & _MASK32
+        if o + 2 > len(buf):
+            raise ValueError("bundle truncated in an entry header")
+        fbyte, n_res = buf[o], buf[o + 1]
+        o += 2
+        head = _PKT_HDR.pack(PACKET_MAGIC, _PKT_VERSION, (seq0 + k) & 0xFFFF, t_ms, fbyte, n_res)
+        if fbyte & FLAG_NO_FACE:
+            packets.append(head)
+            prev = None
+            continue
+        bits = _bits_of(fbyte)
+        n_body = packet_size(bits, n_res) - HEADER_SIZE
+        if mode == MODE_DELTA and prev is not None and prev[0] == bits:
+            r = _BitReader(buf, o)
+            pose = [b + _unzigzag(r.eg(POSE_EG_ORDER)) for b in prev[1]]
+            blend = [b + _unzigzag(r.eg(BLEND_EG_ORDER)) for b in prev[2]]
+            o = r.end()
+            if any(not -32768 <= v <= 32767 for v in pose):
+                raise ValueError("pose out of range after delta decoding")
+            top = (1 << bits) - 1
+            if any(not 0 <= v <= top for v in blend):
+                raise ValueError("blend out of range after delta decoding")
+            n_res_bytes = 2 * n_res
+            if o + n_res_bytes > len(buf):
+                raise ValueError("bundle truncated in a residual")
+            body = (np.asarray(pose, "<i2").tobytes()
+                    + _pack_bits(np.asarray(blend, np.uint16), bits)
+                    + buf[o:o + n_res_bytes])
+            o += n_res_bytes
+        else:
+            if o + n_body > len(buf):
+                raise ValueError("bundle truncated in a packet body")
+            body = buf[o:o + n_body]
+            o += n_body
+            pose, blend = _body_ints(body, bits)
+        packets.append(head + body)
+        prev = (bits, pose, blend)
+    if o != len(buf):
+        raise ValueError(f"{len(buf) - o} stray bytes after the bundle")
+    return packets
+
+
+def is_bundle(buf: bytes) -> bool:
+    return bytes(buf[:1]) == BUNDLE_MAGIC
+
+
+def split_message(buf: bytes) -> list[bytes]:
+    """One motion-channel message -> its motion packets. A single packet
+    (what senders without bundling send) comes back as a one-item list, so
+    receivers accept both. Raises ValueError for anything else."""
+    head = bytes(buf[:1])
+    if head == PACKET_MAGIC:
+        return [bytes(buf)]
+    if head == BUNDLE_MAGIC:
+        return decode_bundle(buf)
+    raise ValueError("not a motion packet or bundle")
+
+
+class Bundler:
+    """Collects the sender's packets into bundles of up to `n`.
+
+    `add` returns a message to send, or None while a bundle is filling. A
+    bundle goes out early, so a code never waits much longer than the bundle
+    would take at full rate, when:
+      * the next packet does not follow in seq (the run is broken);
+      * adding the packet would make the bundle span more than `max_span_ms`
+        of capture time (a slow source, e.g. a 10 fps camera);
+      * the packet says the face is gone (nothing else is coming soon);
+      * `poll` finds the oldest waiting packet older than `max_span_ms`.
+    With n = 1 every packet is sent as it is, unwrapped, which is the format
+    receivers without bundle support understand.
+    """
+
+    def __init__(self, n: int = 1, *, delta: bool = True, max_span_ms: int = 200) -> None:
+        if not 1 <= n <= MAX_BUNDLE:
+            raise ValueError(f"bundle size must be 1..{MAX_BUNDLE}")
+        self.n = n
+        self.delta = delta
+        self.max_span_ms = max_span_ms
+        self._pending: list[bytes] = []
+        self._t0 = 0
+        self._next_seq = 0
+
+    def __len__(self) -> int:
+        return len(self._pending)
+
+    def _pack(self) -> Optional[bytes]:
+        if not self._pending:
+            return None
+        pkts, self._pending = self._pending, []
+        if len(pkts) == 1:
+            return pkts[0]                  # a lone packet needs no wrapper
+        return encode_bundle(pkts, delta=self.delta)
+
+    def add(self, packet: bytes) -> list[bytes]:
+        """Queue one packet; returns the messages to send now (0, 1 or 2)."""
+        seq, t_ms, fbyte, _, _ = _split_packet(packet)
+        out: list[bytes] = []
+        if self._pending and (seq != self._next_seq
+                              or _diff32(t_ms, self._t0) > self.max_span_ms):
+            out.append(self._pack())
+        if not self._pending:
+            self._t0 = t_ms
+        self._pending.append(bytes(packet))
+        self._next_seq = (seq + 1) & 0xFFFF
+        if len(self._pending) >= self.n or fbyte & FLAG_NO_FACE:
+            out.append(self._pack())
+        return [m for m in out if m is not None]
+
+    def poll(self, now_ms: int) -> Optional[bytes]:
+        """Send what is waiting if its oldest packet is past the span limit
+        (call when a tick produced no packet)."""
+        if self._pending and _diff32(now_ms, self._t0) > self.max_span_ms:
+            return self._pack()
+        return None
+
+    def flush(self) -> Optional[bytes]:
+        return self._pack()
+
+
+def _diff32(a: int, b: int) -> int:
+    d = (int(a) - int(b)) & _MASK32
+    return d - 0x100000000 if d >= 0x80000000 else d
+
+
+def bundle_sizes(packets: Iterable[bytes], n: int, *, delta: bool = True) -> list[int]:
+    """Message sizes for a packet stream cut into bundles of n (n = 1: the
+    packets themselves). For rate tables; assumes consecutive seqs."""
+    pkts = list(packets)
+    if n == 1:
+        return [len(p) for p in pkts]
+    return [len(encode_bundle(pkts[i:i + n], delta=delta)) if len(pkts[i:i + n]) > 1
+            else len(pkts[i]) for i in range(0, len(pkts), n)]
+
+
+__all__ = [
+    "BUNDLE_MAGIC", "BUNDLE_VERSION", "BUNDLE_HEADER_SIZE", "MODE_PLAIN", "MODE_DELTA", "MAX_BUNDLE",
+    "encode_bundle", "decode_bundle", "split_message", "is_bundle", "Bundler", "bundle_sizes",
+    "datachannel_dtls_bytes", "datachannel_wire_bytes", "SACK_DTLS_BYTES", "SACK_WIRE_BYTES",
+]

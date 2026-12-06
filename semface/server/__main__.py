@@ -1,0 +1,88 @@
+"""Run the relay:  python -m semface.server --port 8770 [options]   (see setup/server.md)."""
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import sys
+
+from .config import ServerConfig
+
+
+def _devices(text: str) -> tuple[str, ...]:
+    return tuple(d.strip() for d in text.split(",") if d.strip())
+
+
+def build_parser() -> argparse.ArgumentParser:
+    d = ServerConfig()
+    p = argparse.ArgumentParser(prog="python -m semface.server", description="SemFace translation relay server")
+    g = p.add_argument_group("network")
+    g.add_argument("--host", default=d.host)
+    g.add_argument("--port", type=int, default=d.port)
+    g.add_argument("--token", default=os.environ.get("SEMFACE_TOKEN"), help="clients must send ?token= (env SEMFACE_TOKEN)")
+    g.add_argument("--no-rtc", action="store_true", help="decline WebRTC offers; voice stays on the WebSocket")
+    g.add_argument("--stun", action="append", default=[], help="STUN URL for the server's ICE candidates (repeatable)")
+    g = p.add_argument_group("timing")
+    g.add_argument("--delay", type=float, default=d.delay_s, help="constant delay D in seconds (default %(default)s)")
+    g.add_argument("--max-speedup", type=float, default=d.max_speedup)
+    g.add_argument("--asr-step", type=float, default=d.asr_step_s, help="Whisper re-read interval (s)")
+    g.add_argument("--max-unit", type=float, default=d.max_unit_s, help="clause length before a split is sought (s)")
+    g.add_argument("--max-lateness", type=float, default=d.max_lateness_s)
+    g = p.add_argument_group("models")
+    g.add_argument("--fake-models", action="store_true", help="CPU stand-ins, no GPU or downloads (testing)")
+    g.add_argument("--asr-model", default=d.asr_model)
+    g.add_argument("--asr-device", default=d.asr_device)
+    g.add_argument("--asr-beam", type=int, default=d.asr_beam)
+    g.add_argument("--mt-device", default=d.mt_device, help='"cuda:N" (CTranslate2 int8_float16) or "cpu" (int8)')
+    g.add_argument("--mt-beam", type=int, default=d.mt_beam)
+    g.add_argument("--tts-devices", type=_devices, default=d.tts_devices, help="comma list, one TTS model each")
+    g.add_argument("--tts-dtype", default=d.tts_dtype, choices=["auto", "float32", "bfloat16"],
+                   help="auto = bfloat16 on Ampere+, float32 on Turing (Quadro RTX); float16 breaks Qwen3-TTS")
+    g.add_argument("--tts-mode", default=d.tts_mode, choices=["xvector", "icl"])
+    g.add_argument("--enrol-seconds", type=float, default=d.enrol_seconds)
+    g.add_argument("--condition-reference", action="store_true")
+    g = p.add_argument_group("mouth")
+    g.add_argument("--mouth", default=d.mouth, choices=["null", "lam", "none"])
+    g.add_argument("--mouth-device", default=d.mouth_device)
+    g.add_argument("--lam-dir", default=d.lam_dir)
+    g.add_argument("--lam-weight", default=d.lam_weight)
+    p.add_argument("--log-dir", default=d.log_dir, help="per-clause timing log folder ('' = off)")
+    p.add_argument("-v", "--verbose", action="store_true")
+    return p
+
+
+def config_from_args(args: argparse.Namespace) -> ServerConfig:
+    return ServerConfig(
+        host=args.host, port=args.port, token=args.token, rtc=not args.no_rtc, stun=tuple(args.stun),
+        delay_s=args.delay, max_speedup=args.max_speedup, asr_step_s=args.asr_step, max_unit_s=args.max_unit,
+        max_lateness_s=args.max_lateness, fake_models=args.fake_models, asr_model=args.asr_model,
+        asr_device=args.asr_device, asr_beam=args.asr_beam, mt_device=args.mt_device, mt_beam=args.mt_beam,
+        tts_devices=tuple(args.tts_devices), tts_dtype=args.tts_dtype, tts_mode=args.tts_mode,
+        enrol_seconds=args.enrol_seconds, condition_reference=args.condition_reference, mouth=args.mouth,
+        mouth_device=args.mouth_device, lam_dir=args.lam_dir, lam_weight=args.lam_weight,
+        log_dir=args.log_dir or None,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    config = config_from_args(args)
+    from aiohttp import web
+
+    from .app import create_app
+    from .engine import Engine
+    from .opus import opus_source
+
+    logging.getLogger("semface.server").info("Opus from %s", opus_source())
+    engine = Engine.build(config)  # loads (and on first run downloads) the models, then warms them up
+    try:
+        web.run_app(create_app(config, engine), host=config.host, port=config.port)
+    finally:
+        engine.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
