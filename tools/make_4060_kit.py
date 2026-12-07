@@ -197,28 +197,12 @@ Write-Host "Next (admin PowerShell, once):  powershell -ExecutionPolicy Bypass -
 
 CALL_PS1 = r"""# SemFace kit: join the call from this (4060) laptop as a pre-tracked face (s42 by default),
 # driven by this laptop's webcam. The host laptop prints the exact command with its IP.
-#   powershell -ExecutionPolicy Bypass -File .\call_4060.ps1 -Server 192.168.43.20 [-Audio] [-Avatar s7]
+#   powershell -ExecutionPolicy Bypass -File .\call_4060.ps1 -Server 192.168.43.20 [-Audio] [-Avatar s7] [-Teacher] [-Transport relay]
+# The real script is repo\tools\call_guest.ps1, so a `git pull` in repo\ updates it.
 param([Parameter(Mandatory = $true)][string]$Server, [switch]$Audio, [string]$Avatar = "s42",
       [string]$Name = "Guest", [string]$Room = "fyp", [switch]$Teacher,
-      [string]$Hear = "original", [string]$Speaks = "en")
-$ErrorActionPreference = "Stop"
-$env:TORCH_HOME = "$PSScriptRoot\torch_home"
-$py = "$PSScriptRoot\.venv\Scripts\python.exe"
-Set-Location "$PSScriptRoot\repo"
-if (-not (Test-NetConnection $Server -Port 8765 -InformationLevel Quiet -WarningAction SilentlyContinue)) {
-  Write-Warning "Cannot reach the host's signaling server at ${Server}:8765. Same hotspot? Host started? Host firewall (-Ports)?"
-}
-$prefix = (($Server -split '\.')[0..2] -join '.') + '.'
-$a = @("-m", "semface.app.client", "--room", $Room, "--name", $Name, "--renderer", "gagavatar",
-       "--avatar", "..\refs\${Avatar}_tracked.pt", "--signaling", "ws://${Server}:8765/ws", "--stun", "--ice-ip", $prefix)
-if ($Audio) { $a += @("--relay", "ws://${Server}:8770/v1/conf", "--voice-transport", "ws", "--speaks", $Speaks, "--hear", $Hear) }
-else { $a += "--no-audio" }
-# the trained fast refiner when the kit has one (-Teacher forces GAGAvatar's own: sharper, ~24 fps here)
-if ((-not $Teacher) -and (Test-Path "weights\refiner\student_base.pt")) { $a += @("--refiner-ckpt", "weights\refiner\student_base.pt") }
-# measured 7 Dec on the RTX 4060: GAGAvatar's own refiner runs 24 fps in fp32 but 19.6 in fp16
-if ($Teacher) { $a += "--no-fp16" }
-Write-Host "Look at the screen with a relaxed face for the first second (neutral calibration)."
-& $py @a
+      [string]$Hear = "original", [string]$Speaks = "en", [string]$Transport = "auto", [switch]$DryRun)
+& "$PSScriptRoot\repo\tools\call_guest.ps1" @PSBoundParameters
 """
 
 README_CALL = """# Optional: a two-laptop SemFace call
@@ -246,8 +230,23 @@ If the direct link between the laptops fails (a firewall or antivirus), the call
 - guest: `.\\call_4060.ps1 -Server <host IP> -Audio -Hear en` (the guest hears the host in English).
 The host's SSH tunnel carries both laptops' audio to the server. Use headphones.
 
-**Afterwards, on BOTH laptops (admin):** `call_firewall.ps1 -Remove`. Then delete this whole kit folder from the guest laptop.
-It also holds what the call received (your face's reference crop).
+**Updating the code with git** (the guest is a collaborator on the GitHub repo: accept the invitation
+from GitHub's email first). Once, in PowerShell (install Git first if needed: `winget install -e --id Git.Git`,
+then open a new PowerShell). The first `git fetch` may open a GitHub sign-in window: use your own GitHub account.
+```
+cd C:\\semface_kit\\repo
+git init -b main
+git remote add origin https://github.com/Sithum02/SemFace.git
+git fetch origin
+git checkout -f -B main origin/main
+git branch -u origin/main
+```
+This turns `repo\\` into a git checkout. The kit's weights, GAGAvatar files and refs are git-ignored, so they stay.
+After that, `cd C:\\semface_kit\\repo` then `git pull` brings every code update. New trained weights do not come through git; they come by copy.
+
+**After each call session, on BOTH laptops (admin):** `call_firewall.ps1 -Remove` (add the rules again before the next call).
+The guest keeps the face it receives in memory only; nothing of the host's face is saved here.
+When the project is over, delete this whole kit folder from the guest laptop.
 """
 
 

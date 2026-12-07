@@ -93,6 +93,7 @@ def test_ct2_cache_dir_is_under_hf_home(monkeypatch, tmp_path):
 
 
 def test_ct2_model_is_converted_once_and_reused(monkeypatch, tmp_path):
+    pytest.importorskip("ctranslate2")      # server-side package; the laptops do not have it
     monkeypatch.setattr("huggingface_hub.constants.HF_HOME", str(tmp_path))
     monkeypatch.setattr(mt, "_local_snapshot", lambda name: name)
     conversions = []

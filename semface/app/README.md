@@ -43,7 +43,8 @@ Motion bundling is in `semface/code/bundle.py`.
 
 Verified on one laptop on 7 Dec 2026, with the guest run exactly as the 4060 kit runs it (`outputs/app_smoke/kit_guest_loopback/`). The two-laptop call itself has not been run yet.
 
-Scripts: `tools\call_host.ps1`, `tools\call_firewall.ps1`, and the kit's `call_4060.ps1`. They do what is written below.
+Scripts: `tools\call_host.ps1`, `tools\call_firewall.ps1`, and `tools\call_guest.ps1` (the guest, run from the 4060 kit folder; the kit's `call_4060.ps1` forwards to it). They do what is written below.
+The kit's `repo\` folder can be turned into a git checkout, so the guest gets code updates with `git pull` (steps in the kit's `README_CALL.md`).
 
 **0. Same network.** Put both laptops on the same Wi-Fi or phone hotspot.
 - On laptop 1, run `ipconfig` and note the Wi-Fi IPv4 address: `<L1_IP>`, e.g. `192.168.43.20`.

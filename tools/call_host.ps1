@@ -20,11 +20,12 @@ $ip = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
        Select-Object -First 1).IPAddress
 if (-not $ip) { throw "No Wi-Fi IPv4 address: connect to the hotspot first (or pass -Prefix 192.168.x.)" }
 if (-not $Prefix) { $Prefix = (($ip -split '\.')[0..2] -join '.') + '.' }
-$guest = "powershell -ExecutionPolicy Bypass -File .\call_4060.ps1 -Server $ip"
+# run in the guest's kit folder; repo\tools\call_guest.ps1 is the script `git pull` keeps current
+$guest = "powershell -ExecutionPolicy Bypass -File .\repo\tools\call_guest.ps1 -Server $ip"
 if ($Audio -or $Relay) { $guest += " -Audio" }
 Write-Host ""
 Write-Host "This laptop's Wi-Fi IP: $ip" -ForegroundColor Green
-Write-Host "On the 4060 laptop run:  $guest" -ForegroundColor Green
+Write-Host "On the 4060 laptop, in its kit folder, run:  $guest" -ForegroundColor Green
 if ($Relay) { Write-Host "  (add -Hear <lang> there for the language the guest wants to hear, e.g. -Hear en)" -ForegroundColor Green }
 Write-Host ""
 
