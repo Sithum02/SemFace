@@ -23,24 +23,38 @@ The user's recording is `06.12.2026/me/WIN_20261206_18_17_50_Pro.mp4`. It is git
 | **Own ARKit→FLAME map** (new) | `tools/fit_map_synth.py` → `weights/arkit_to_flame/gagavatar_synth.npz` (kept in git) | fitted by analysis-by-synthesis on 2,400 GAGAvatar renders (user + s42). Held-out R²: jaw 0.89, eyes 0.55, expression 0.46. **Now with closed-loop gain correction** (round 1, left/right gains equal; previous map kept as `gagavatar_synth_v1.npz`). Held-out real frames, slope/corr: jaw 0.65/0.84 → **1.02/0.87**, pucker 0.47/0.55 → 0.81/0.65, lower lip 0.51/0.66 → 0.67/0.76, lookOut 0.78/0.71 → 0.98/0.80; blinks, smile and lookDown unchanged. Rounds 2–3 hurt the eyes, so they were not used |
 | **Demo tool** (new) | `tools/demo_video.py` | done. Clip or codes → packet round trip → render → side-by-side mp4 (+ audio) + JSON + PNG sheet. It also prints an **expression-fidelity table** (MediaPipe on the camera vs on the render) |
 | Baselines | `baselines/` | runs end to end with local ffmpeg. LPIPS, DISTS and FVD untested until installed |
-| Speech + relay server | `semface/speech/`, `semface/server/`, `tools/send_wav_client.py` | works with the real client on the laptop (5.5–8 s late per clause on the 4 GB GPU). Not yet on the server |
+| Speech + relay server | `semface/speech/`, `semface/server/`, `tools/send_wav_client.py` | **Runs on the GPU server** (7 Dec, 01:45). `~/semface` → `/mnt/pasindu_drive`; 140 tests pass. Relay on `127.0.0.1:8770` (ASR+MT on cuda:2, TTS fp32 on cuda:1), reached through the SSH tunnel `ssh -N -L 8770:localhost:8770 fyp-gpu`. JFK → correct Spanish from the laptop. Clause start delay 4.8–7.1 s (mean 6.3) because the TTS GPU is shared with teammates (TTS RTF 0.8–1.5), so run with `--delay 7`. `tools/call_host.ps1 -Relay -Hear es` sends a two-laptop call through it. Stop the relay when not in use (~8 GB on shared GPUs) |
 | Conference app | `semface/app/` | headless self-test passes. **The GUI, real WebRTC and GAGAvatar in the app have not been run yet** |
-| **Fast refiner** (agent B, in progress) | `semface/render/fast_refiner.py`, `bench/bench_refiner_candidates.py`, `GAGAvatarConfig(refiner_ckpt=…)`, `bench_renderer.py --refiner-ckpt` | 9 student architectures. Untrained "base" (1.5 M params) is 7.7 ms vs the teacher's 66 ms; end to end **25 ms = 40 fps on the RTX 2050** (speed only). Training code next |
+| **Fast refiner** (agent B, trained 7 Dec) | `semface/render/fast_refiner.py`, `train/refiner/`, **`weights/refiner/student_base.pt`** (1.5 M params) | Distilled on the laptop RTX 2050: 14,086 steps in ~1.5 h of training (it paused overnight). PSNR vs the teacher: **31.2 dB on seen identities, 26.2 dB on an unseen one** (s5). **v2 (7 Dec, now `student_base.pt`):** +3 h with 13 more public identities (36 avatars). On a fixed eval set (16 samples per ref) v1 → v2: **unseen 25.86 → 26.39 dB** (4 hold-outs), **seen 28.39 → 29.74 dB**; better on every reference. v1 is kept as `student_base_v1.pt` (see `train/refiner/README.md`). Visually close; slightly softer detail. **31.5 fps end to end on the RTX 2050** (teacher 9.7–10.1). Used by the app via `--refiner-ckpt` and by the call scripts automatically (`-Teacher` to disable). Next: train on many HDTF identities (server/Kaggle) for unseen faces |
 | **Training-data pipeline** (agent C, done 7 Dec) | `train/data/` (prepare, crop, records, track_refs, hdtf_download, video_io), `setup/server_training.md` | 28 tests pass. Smoke test on 3 clips is OK. All of HDTF ≈ 12.6 GB prepared, 0.5–1 h on 38 workers. `track_refs` is only tested with a fake tracker. The FLAME .pkl for SMIRK needs a one-time chumpy-free conversion |
-| **Two-laptop call** (agent D, 7 Dec) | `semface/app/` (DTLS 1.2 pin, `--avatar`, `--send-tracked`, `--ice-ip`, `--bundle`), `tools/call_host.ps1`, `tools/call_firewall.ps1`, kit `call_4060.ps1` | Local WebRTC call works. The sender sends its tracked params (~50 KB once), so receivers need no tracker. The GAGAvatar loopback test is pending |
+| **Two-laptop call** (agent D, done 7 Dec) | `semface/app/` (DTLS 1.2 pin, `--avatar`, `--send-tracked`, `--ice-ip`, `--headless`), `semface/code/bundle.py`, `tools/call_host.ps1`, `tools/call_firewall.ps1`, kit `call_4060.ps1` | **Real WebRTC call works** (one-laptop loopback; the kit-style guest built the host's face from 33 KB of tracked params, no tracker). Bundling N=3 with delta coding: payload 9.2 kbps, **25.4 kbps on the wire** incl. SACKs (N=1: 55.7). **Format 'R' (agent E, 7 Dec, now the default):** arithmetic-coded with frozen tables, N=3 payload **6.3 kbps** (22.4 on the wire); 'Q' is sent to peers without 'R', latency p50 90 ms (stub). GUI and audio path not run yet. **Live GAGAvatar receiver on the RTX 2050** (headless, sender at 25 codes/s, 7 Dec, after the render-aim fix below): student N=3 **24.9 fps, 0 codes skipped, latency p50 124 ms**; student N=1 25.0 fps, 44 ms; teacher N=3 9.6 fps (GPU-bound), 172 ms. **Final check, 12:45 (v2 student + blink map + 'R')**: 25.0 fps, 0 skipped, 0 lost, 119 ms, render 29 ms, payload 5.5 kbps, wire 13.7 kbps |
 | **RTX 4060 kit** (new) | `tools/make_4060_kit.py` → `outputs/kit_4060/` + `outputs/kit_4060.zip` (703 MB) | done; rehearsed here. Needs only Python 3.11 + pip there (prebuilt sm_89 rasterizer, pre-tracked s7/s42, bundled DINOv2 code). No user face inside |
 
 **Agents (7 Dec, night; resumed after the 6 Dec usage limit):** each can be resumed with SendMessage to its id.
-- **A** (`af1ee4bdc514ac41f`): VVC equal-bitrate panel in `tools/demo_video.py`. Working; it already added `--vvc` and an ArcFace identity score.
-- **B** (`ab6329c68b5f4a143`): **training the fast refiner on the laptop GPU overnight** (`outputs/train/refiner/base_v1/`, 14 identities). The trained student goes into the kit before the 4060 visit (7 Dec, 12:00).
+- **A** (`af1ee4bdc514ac41f`): **done**: the VVC equal-bitrate panel (see Key numbers).
+- **B** (`ab6329c68b5f4a143`): **done**: the trained student `weights/refiner/student_base.pt` (see the table). Its run dir is `outputs/train/refiner/base_v1/`.
 - **C** (`a6954b95ee7d79fc4`): **done**: the training-data pipeline (see the table).
-- **D** (`a55c25c44676c41be`): the two-laptop call. Commands delivered; the GAGAvatar loopback test with the kit's guest script is running.
+- **D** (`a55c25c44676c41be`): **done**: the two-laptop call (see the table). Open: after `I` (change reference) mid-call, a sender without a tracker sends only images, which a receiver without a tracker cannot build.
 
-Laptop tests: 223 pass (7 Dec, after C's fix).
+Laptop tests: **237 pass** (7 Dec, 01:30).
 
 ## Key numbers so far
 - **Baselines** (3 sample clips, 256², 25 fps, low delay). BD-rate vs VVC on PSNR-Y: SVT-AV1 **+10 %**, libaom **+26 %**, x265 **+45 %**, x264 **+159 %**.
   - VVC's lowest point is about **2.9 kbps**, with CSIM about 0.33 at 3.3 kbps. The others bottom out at 5–9 kbps.
+- **Live motion format 'R'** (agent E, 7 Dec; `semface/code/static_coder.py`, `semface/code/tables/motion_r1.npz`, `tools/fit_motion_tables.py`, `tests/test_code_bundle_r.py`):
+  - Arithmetic coding with frozen tables (intra / delta / predicted pose, 5 context tables per blendshape). It decodes bit-exactly to the same packets as 'Q' and is never larger.
+  - Bits per code, held-out data (incl. other people's clips), whole messages: N=1 592 → **303**, N=3 323 → **185**.
+  - Two headless clients, 25 codes/s, stub renderers, payload / on-wire kbps:
+
+    | N | 'Q' | 'R' |
+    |---|---|---|
+    | 1 | 14.8 / 56.1 | 9.0 / 50.1 |
+    | 3 | 8.9 / 24.6 | **6.3 / 22.4** |
+    | 5 | 8.1 / 19.2 | 5.7 / 16.8 |
+
+  - On the wire the SCTP/DTLS headers and SACKs (~186 B per message) dominate. The offline 1.6–2.9 kbps figures leave out the 9 B header and the per-bundle intra code.
+  - The tables were fitted on only 434 codes; a refit changes the tag, so both laptops need the same table file.
+- **Reference image:** AVIF q80 is **0.55× the size of JPEG q90** at the same SSIM, with the same ArcFace score (9 frames from d11/d13/s18). WebP saves only ~10 %. AVIF is opt-in (`--reference-format avif`), because OpenCV and older clients, including the 4060 kit before 7 Dec, read only JPEG. With AVIF the 21 KB reference would be ~11.5 KB, which closes part of VVC's lead at equal total rate on short clips.
 - **Motion code on the real webcam** (wink clip, 281 frames, 26.4 fps):
   - raw 15.6 kbps;
   - arithmetic-coded **3.47 kbps** absolute, **2.85 kbps** neutral-calibrated;
@@ -76,6 +90,27 @@ Laptop tests: 223 pass (7 Dec, after C's fix).
 
   - With PeizhiYan's map the jaw stayed shut while talking: 0.17 jawOpen became about 3° of FLAME jaw.
 
+- **SemFace vs H.266/VVC on the user's clip** (agent A, 7 Dec; `tools/vvc_anchor.py`, `tools/compare_metrics.py`, `demo_video.py --vvc`). **Full-length rerun, all 346 frames (7 Dec, 09:20)** below; the first run rendered only 150 frames:
+
+  | Matched on | VVC | SemFace | Verdict |
+  |---|---|---|---|
+  | **Total rate**, 34.5 s clip (6.65 kbps incl. the 21 KB reference) | QP 30 at 256² / QP 36 at 512²: clean, PSNR-Y 37.4–37.8, identity **0.86–0.87**, fidelity corr 0.68–0.69 | identity 0.796, fidelity corr 0.68 | **VVC wins** at this rate: the reference alone is 4.9 kbps on so short a clip. (The 150-frame run had SemFace 0.79 on fidelity) |
+  | **Steady state** (long call: VVC P/B frames vs SemFace motion; VVC 1.82 kbps, SemFace 1.63) | QP 45–51: blocky, PSNR-Y 30.1–30.6, identity 0.46, fidelity 0.15–0.19; jaw and blinks collapse (corr ≈ 0) | identity **0.796**, fidelity **0.68** | **SemFace wins clearly** |
+
+  - **SemFace's weak channels** (full clip): blinks corr 0.62–0.64 but gain only 0.34–0.47; browInnerUp 0.33; browDown −0.10; mouthPucker 0.20.
+    - About a third of the blink loss is the clip's **10 fps**: the sender's One-Euro filter keeps 0.64–0.70 of a 1–2-frame blink. At 25 fps it keeps 0.93 (corr 0.97; measured on d11/d13/s18). So the live call loses less, and a 25–30 fps recording would score better.
+    - The rest is the map/render chain. GAGAvatar can render full blinks (MediaPipe reads up to 0.87 on its renders) and brow raises (0.94), but brow-lowering barely (max 0.22).
+    - **Done 7 Dec (12:40): blink input gain ×1.4** on the r1sym map. It is now the active `gagavatar_synth.npz`; `_r1sym.npz` is the old map and `_r1sym_blink14.npz` a copy of the new one.
+      - Closed loop on the public 25 fps codes (`outputs/codes_public/`, 3 avatars): blink slope 0.79/0.71 → 0.90/0.80 at ×1.25, and nothing else moves.
+      - End to end vs the camera: d11 blink corr 0.38/0.32 → 0.45/0.41, gain 0.53/0.54 → 0.65/0.73. d13 blink corr 0.93/0.92 → 0.95/0.93, gain 0.83/0.74 → 1.03/0.91. Means unchanged (d11 0.76 → 0.77, d13 0.66 → 0.65). Renders: `outputs/demo/d1{1,3}_map_*.mp4`.
+      - **Brows rejected:** scaling the brow inputs (×1.5–3) does raise brow slopes (browInnerUp 0.09 → 0.56), but it halves blink correlation (0.65 → 0.31–0.44) and costs smile correlation. In the linear map the brow rows also move the eyelids. Brows need a refit (an MLP, or decorrelated eye/brow rows), not a gain.
+
+  - **Claim to make:** at long-call bitrates (≤ 2 kbps), VVC breaks down while SemFace holds identity and expression. Do not claim a win on a 30 s clip that counts the reference.
+  - **Levers:** a smaller reference (21 KB JPEG q90 → ~8 KB WebP/AVIF) and higher-fidelity rendering.
+  - **LPIPS/DISTS** need the torchvision backbone weights, which the user downloads once: `python -c "import torchvision as tv; tv.models.alexnet(weights='DEFAULT'); tv.models.vgg16(weights='DEFAULT')"`.
+  - **Rerun at full length** (VVC is cached) when the GPU is free: `tools\demo_video.py <clip> --vvc-jobs 3 --out outputs\demo\me_vs_vvc.mp4`, plus `--vvc-match steady`.
+  - Outputs: `outputs/demo/me_vs_vvc{,_steady}.mp4/.json/_sheet.png`.
+
 ## Demo outputs
 - **`outputs/demo/me_map_r1.mp4`** (7 Dec): the user's clip with the gain-corrected map; the mouth now opens with speech. **Current best demo.** Identity (ArcFace cosine, camera vs avatar) 0.80.
 - `outputs/demo/me_ownmap.mp4`: the same with the first own map (jaw gain 0.59).
@@ -107,13 +142,16 @@ Laptop tests: 223 pass (7 Dec, after C's fix).
 7. **Voice-clone mode** for live: xvector (default) or ICL. Not decided.
 
 ## Next steps
-1. **User:** watch `outputs/demo/me_ownmap.mp4` (and `me.mp4` for the before). For the next recordings, use a **brighter room**: the Camera app dropped to 10 fps in the dim light; 25–30 fps is needed for fair bitrate and smoothness numbers.
-2. **Claude:** add an equal-bitrate **VVC panel** to the demo, the key visual argument against H.266. VVenC at ~2–3 kbps on the same crop.
-3. **Claude:** improve the map (open issue 1): MLP, more identities on the server, blink/jaw gain.
-4. **User:** the RTX 4060 benchmark with the kit: copy `outputs/kit_4060.zip`, unzip, run `setup_4060.ps1` then `run_4060.ps1` (see its `README_4060.md`), bring back `results\`, delete the kit there. That gives the go/no-go fps for the teacher and the fast-refiner students.
-5. **Claude + user:** run the app with `--renderer gagavatar` on two machines (or `--video` on one).
-6. **User + Claude:** server: copy the code (`setup/README.md` §7), install per `setup/server.md`, start the relay, test with `tools/send_wav_client.py`.
-7. HDTF baselines on the server with LPIPS, DISTS and FVD.
+*(Updated 7 Dec, 12:50. Done since 6 Dec: the VVC panel, the server relay, the fast refiner v1 → v2, live fps, the 'R' format, the blink gain.)*
+
+1. **User, once:** `.\.venv\Scripts\python.exe -m pip install "librosa==0.11.0"` in `D:\FYP\New folder`. The local audio relay (`call_host.ps1 -Audio`) needs it.
+2. **User:** the RTX 4060 run with the kit. **Use the zip from 7 Dec, 12:45 or later** (v2 student, blink map, 'R', playout fix). Copy `outputs/kit_4060.zip`, unzip, run `setup_4060.ps1` then `run_4060.ps1`, and bring back `results\`. Optionally hold the two-laptop call (`README_CALL.md`).
+3. **User:** record a new clip in a **bright room at 25–30 fps**. The 10 fps clip halves blinks before they reach the map.
+4. **Claude:** brows. Refit the map so the brow and eye rows don't interfere: an MLP, or a ridge with decorrelated eye and brow rows, on more identities (server).
+5. **Claude:** more identities for the refiner (HDTF on the server or Kaggle). Unseen faces are still at 26.4 dB vs 29.7 dB seen.
+6. **Decide:** voice bitrate. Opus at 24 kbps is now ~4× the motion stream. 12–16 kbps would cut the call's total far more than further motion coding would.
+7. **Optional:** refit the 'R' tables on more codes (`tools/fit_motion_tables.py`; both laptops then need the same table file). Make the AVIF reference the default once every client decodes it.
+8. HDTF baselines on the server with LPIPS, DISTS and FVD.
 
 ## Machines
 - **Laptop:**

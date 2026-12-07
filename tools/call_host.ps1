@@ -1,8 +1,14 @@
-# SemFace two-laptop call: the HOST laptop (runs signaling, and the relay with -Audio).
-#   powershell -ExecutionPolicy Bypass -File tools\call_host.ps1                # video only
-#   powershell -ExecutionPolicy Bypass -File tools\call_host.ps1 -Audio         # + audio through a local relay (no translation)
+# SemFace two-laptop call: the HOST laptop (runs signaling; audio via a relay).
+#   powershell -ExecutionPolicy Bypass -File tools\call_host.ps1                     # video only
+#   powershell -ExecutionPolicy Bypass -File tools\call_host.ps1 -Audio              # + plain audio, local relay (no translation)
+#   powershell -ExecutionPolicy Bypass -File tools\call_host.ps1 -Relay -Hear es     # + TRANSLATED audio via the GPU server
+# -Relay opens an SSH tunnel (ssh fyp-gpu) on 0.0.0.0:8770, so the guest reaches the server relay through
+# this laptop and the key never leaves it. Start the relay on the server first (setup/server.md §8, --delay 7).
 # Both laptops must be on the same Wi-Fi or phone hotspot. Run tools\call_firewall.ps1 -Ports once first (admin).
-param([switch]$Audio, [string]$Name = "Host", [string]$Prefix = "", [string]$Room = "fyp", [switch]$NoPreviewSelf)
+# Uses the trained fast refiner (weights\refiner\student_base.pt) when present; -Teacher forces GAGAvatar's own.
+param([switch]$Audio, [switch]$Relay, [string]$Hear = "original", [string]$Speaks = "en",
+      [string]$Name = "Host", [string]$Prefix = "", [string]$Room = "fyp", [switch]$NoPreviewSelf,
+      [switch]$Teacher)
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 Set-Location $repo
@@ -14,19 +20,33 @@ $ip = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
        Select-Object -First 1).IPAddress
 if (-not $ip) { throw "No Wi-Fi IPv4 address: connect to the hotspot first (or pass -Prefix 192.168.x.)" }
 if (-not $Prefix) { $Prefix = (($ip -split '\.')[0..2] -join '.') + '.' }
+$guest = "powershell -ExecutionPolicy Bypass -File .\call_4060.ps1 -Server $ip"
+if ($Audio -or $Relay) { $guest += " -Audio" }
 Write-Host ""
 Write-Host "This laptop's Wi-Fi IP: $ip" -ForegroundColor Green
-Write-Host "On the 4060 laptop run:  powershell -ExecutionPolicy Bypass -File .\call_4060.ps1 -Server $ip$(if ($Audio) { ' -Audio' })" -ForegroundColor Green
+Write-Host "On the 4060 laptop run:  $guest" -ForegroundColor Green
+if ($Relay) { Write-Host "  (add -Hear <lang> there for the language the guest wants to hear, e.g. -Hear en)" -ForegroundColor Green }
 Write-Host ""
 
 Start-Process powershell -WorkingDirectory $repo -ArgumentList "-NoExit", "-Command", "& '$py' -m semface.app.signaling"
-if ($Audio) {
+if ($Relay) {
+  # tunnel to the GPU server's relay, open to the hotspot so the guest can use it too
+  Start-Process powershell -ArgumentList "-NoExit", "-Command", "Write-Host 'SSH tunnel to the relay (keep open)'; ssh -N -L 0.0.0.0:8770:localhost:8770 fyp-gpu"
+} elseif ($Audio) {
+  # the local relay's audio path needs librosa (not in the app's requirements)
+  & $py -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('librosa') else 1)"
+  if ($LASTEXITCODE -ne 0) {
+    throw "The local relay needs librosa. Run once:  .\.venv\Scripts\python.exe -m pip install `"librosa==0.11.0`""
+  }
   Start-Process powershell -WorkingDirectory $repo -ArgumentList "-NoExit", "-Command", "& '$py' -m semface.server --fake-models"
 }
 Start-Sleep -Seconds 3
 
 $a = @("-m", "semface.app.client", "--room", $Room, "--name", $Name, "--renderer", "gagavatar", "--stun", "--ice-ip", $Prefix)
-if ($Audio) { $a += @("--relay", "ws://127.0.0.1:8770/v1/conf", "--voice-transport", "ws", "--hear", "original") }
-else { $a += "--no-audio" }
+if ($Audio -or $Relay) {
+  $a += @("--relay", "ws://127.0.0.1:8770/v1/conf", "--voice-transport", "ws", "--speaks", $Speaks, "--hear", $Hear)
+} else { $a += "--no-audio" }
 if ($NoPreviewSelf) { $a += "--no-preview-self" }
+$student = Join-Path $repo "weights\refiner\student_base.pt"
+if ((-not $Teacher) -and (Test-Path $student)) { $a += @("--refiner-ckpt", $student); Write-Host "fast refiner: $student" }
 & $py @a

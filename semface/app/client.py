@@ -42,7 +42,8 @@ from typing import Callable, Optional
 import numpy as np
 from aiortc import RTCIceServer
 
-from semface.code.bundle import Bundler, datachannel_wire_bytes
+from semface.code.bundle import Bundler, datachannel_wire_bytes, to_legacy
+from semface.code.static_coder import load_tables as load_motion_tables
 
 from . import protocol as P
 from . import ui
@@ -50,12 +51,12 @@ from .audio_relay import DEFAULT_SERVER, AudioRelay, lang_name
 from semface.code.calibration import NeutralCalibration
 
 from .codec import (RENDERERS, TRACKERS, ReceiverCodec, SenderCodec, calibration_from_images,
-                    decode_reference_jpeg, encode_reference_jpeg, load_reference_rgb,
+                    decode_reference_jpeg, encode_reference_image, load_reference_rgb,
                     load_tracked_avatar, make_renderer, make_tracker, normalize_tracked,
                     pack_tracked_avatar, split_reference_set)
 from .media import (AVSync, CameraReader, ClockSync, LatestSlot, MicReader, RateMeter,
                     SpeakerMixer, VideoFileReader, capture_clock_ms, grab_video_frames,
-                    list_devices, probe_input_rate)
+                    list_devices, probe_input_rate, render_aim)
 from .opus_codec import SAMPLE_RATE
 from .peer import DEFAULT_STUN, NeuralPeer, build_ice_servers, restrict_host_candidates
 from .signaling import DEFAULT_PORT, SignalingClient
@@ -93,12 +94,16 @@ _MASK = 0xFFFFFFFF
 CLOCK_PING_S = 2.0
 LATENCY_KEEP = 100           # recent latency samples per face, for the HUD median
 
-# Codes per motion message (semface/code/bundle.py). Measured on one laptop
-# (outputs/app_smoke/): at 25 codes/s, N = 1 costs ~55 kbps on the wire in both
-# directions together, N = 3 ~22 kbps, N = 5 ~15 kbps, against 15 kbps of raw
-# packets. Each step adds 40 ms of latency at 25 fps; with audio on, the face
-# waits for the voice anyway, which hides it.
+# Codes per motion message (semface/code/bundle.py). Measured between two
+# clients on one laptop at 25 codes/s (outputs/app_smoke/wire_n*): on the wire,
+# both directions together, N = 1 55.7 kbps, 2 33.2, 3 24.7, 5 19.3, against
+# 14.7 kbps of raw packets. Each step adds 40 ms of latency at 25 fps; 3 keeps
+# it at 80 ms, and with audio on the face waits for the voice anyway.
 DEFAULT_BUNDLE = 3
+# Bundle format: 'R' (static arithmetic coding, about half the payload of 'Q'
+# on held-out codes; tools/fit_motion_tables.py) for peers that announce it
+# in their hello, 'Q' for older peers (the sender re-codes for them).
+DEFAULT_BUNDLE_FORMAT = "R"
 
 # With --avatar (someone else's face as the reference) your neutral expression
 # is the median of your first this-many camera frames with a face (~1 s).
@@ -159,6 +164,9 @@ class RemoteState:
     clock: ClockSync = field(default_factory=ClockSync)
     # Capture (their clock) to drawn (ours), ms, for the newest renders.
     latency_ms: "deque[int]" = field(default_factory=lambda: deque(maxlen=LATENCY_KEEP))
+    # Their hello said they decode 'R' bundles with our tables. Until then
+    # (and for older clients) they get 'Q'.
+    motion_r: bool = False
 
     def latency_median(self) -> Optional[float]:
         samples = list(self.latency_ms)
@@ -180,8 +188,15 @@ class ConferenceApp:
         self._tx_msgs = RateMeter()                  # motion messages (bundles) per stream
         self._tx_audio = RateMeter()
         self._track_ms = 0.0
+        fmt = "Q" if args.no_bundle_delta else getattr(args, "bundle_format", DEFAULT_BUNDLE_FORMAT)
         self.bundler = Bundler(args.bundle, delta=not args.no_bundle_delta,
-                               max_span_ms=args.bundle_max_ms)
+                               max_span_ms=args.bundle_max_ms, fmt=fmt)
+        try:
+            self._motion_tag = load_motion_tables().tag     # 'R' tables we can decode
+        except Exception as exc:                            # missing or broken table file
+            log.warning("no 'R' motion tables (%s); sending 'Q'", exc)
+            self._motion_tag = None
+            self.bundler.fmt = "Q"
         # Headless runs (headless.py) watch frames through these; the GUI does not.
         self.frame_hook: Optional[Callable] = None   # (who, frame_bgr, code, latency_ms, render_ms)
         self.capture_hook: Optional[Callable] = None  # (frame_bgr, t_ms, payload)
@@ -200,6 +215,9 @@ class ConferenceApp:
         # fp16 halves the refiner's time on GeForce cards (GAGAvatar: 110 -> 99 ms
         # on the RTX 2050) with no visible change; only GAGAvatar takes it.
         extra = {"fp16": args.fp16} if args.renderer == "gagavatar" else {}
+        if args.renderer == "gagavatar" and getattr(args, "refiner_ckpt", None):
+            # the distilled fast refiner (train/refiner): ~25 ms/frame vs ~99 on the RTX 2050
+            extra["refiner_ckpt"] = args.refiner_ckpt
         self.renderer = make_renderer(args.renderer, device=args.device, **extra)
         self.render_lock = threading.Lock()
 
@@ -293,8 +311,9 @@ class ConferenceApp:
     def _encode_references(self, frames: list) -> list:
         """The reference set as sent: JPEG frames, plus the tracked avatar
         when there is one (codec.pack_tracked_avatar)."""
-        jpegs = [encode_reference_jpeg(f, max_dim=self.args.reference_max_dim,
-                                       quality=self.args.reference_quality)
+        jpegs = [encode_reference_image(f, max_dim=self.args.reference_max_dim,
+                                        quality=self.args.reference_quality,
+                                        fmt=getattr(self.args, "reference_format", "jpeg"))
                  for f in frames[:P.MAX_REFERENCE_FRAMES - 1]]
         if self.tracked_avatar is not None:
             jpegs.append(pack_tracked_avatar(self.tracked_avatar))
@@ -421,8 +440,15 @@ class ConferenceApp:
     def _broadcast_motion(self, payload: bytes):
         if self.loop is None:
             return
-        for peer in list(self.peers.values()):
-            self.loop.call_soon_threadsafe(_swallow, peer.send_motion, payload)
+        legacy = None
+        for pid, peer in list(self.peers.items()):
+            message = payload
+            r = self.remotes.get(pid)
+            if payload[:1] == b"R" and (r is None or not r.motion_r):
+                if legacy is None:                    # older peer: re-code as 'Q', once
+                    legacy = to_legacy(payload)
+                message = legacy
+            self.loop.call_soon_threadsafe(_swallow, peer.send_motion, message)
 
     def _on_mic_chunk(self, pcm: np.ndarray):
         # The callback fires once the whole block has been captured, so "now"
@@ -494,12 +520,12 @@ class ConferenceApp:
                     continue
                 # Audio is the master clock when there is any; otherwise the
                 # codes play out at their capture cadence (bundles included).
-                playhead = remote.av_sync.playhead_t_ms()
-                if playhead is None:
-                    playhead = codec.playout.playhead_t_ms()
-                aim = None if playhead is None else playhead + remote.render_ms
+                audio = remote.av_sync.playhead_t_ms()
+                video = codec.playout.playhead_t_ms() if audio is None else None
+                aim, slack = render_aim(audio, video, remote.render_ms,
+                                        codec.playout.frame_ms, AV_SYNC_SLACK_MS)
                 try:
-                    frame = codec.frame_for(aim, AV_SYNC_SLACK_MS, only_if_changed=True)
+                    frame = codec.frame_for(aim, slack, only_if_changed=True)
                 except Exception as exc:
                     log.warning("[%s] render failed: %s", remote.name, exc)
                     continue
@@ -543,7 +569,11 @@ class ConferenceApp:
         now = time.perf_counter()
         period = min_period
         if others_waiting and self.args.self_preview_fps > 0:
-            period = max(period, 1.0 / self.args.self_preview_fps)
+            # ...and to a third of the GPU's time: on a loaded GPU a 4 fps cap
+            # alone still let the preview take every other render (measured
+            # 1.9 self vs 1.7 remote fps at 280 ms per render).
+            period = max(period, 1.0 / self.args.self_preview_fps,
+                         3 * self._self_render_ms / 1000)
         if now - last_render.get("", 0.0) < period:
             return False
         try:
@@ -697,6 +727,9 @@ class ConferenceApp:
                 r.clock.on_pong(msg)
             elif kind == "hello":
                 r.name = msg.get("name", r.name)
+                formats = msg.get("motion_formats") or []
+                r.motion_r = ("R" in formats and self._motion_tag is not None
+                              and msg.get("motion_tables") == self._motion_tag)
                 log.info("[%s] hello (%s, renderer %s, bundle %s)", r.name, msg.get("client", "?"),
                          msg.get("renderer", "?"), msg.get("bundle", 1))
             elif kind == "bye":
@@ -746,6 +779,8 @@ class ConferenceApp:
             return
         peer.send_ctrl({"type": "hello", "name": self.args.name,
                         "client": "semface-app", "renderer": self.args.renderer,
+                        "motion_formats": ["S", "Q"] + (["R"] if self._motion_tag is not None else []),
+                        "motion_tables": self._motion_tag,
                         "audio": "opus-relay", "bundle": self.args.bundle})
         peer.send_reference(self._ref_set_id, self.reference_jpegs)
         if self.sender is not None:
@@ -1125,6 +1160,8 @@ def parse_args(argv=None):
                    help="Cap the render rate per remote peer (0 = as fast as the GPU allows)")
     g.add_argument("--fp16", action=argparse.BooleanOptionalAction, default=True,
                    help="GAGAvatar's refiner in fp16 (faster on GeForce cards)")
+    g.add_argument("--refiner-ckpt", default=None, metavar="PT",
+                   help="gagavatar: use the distilled fast refiner (e.g. weights/refiner/student_base.pt)")
     g.add_argument("--bundle", type=int, default=DEFAULT_BUNDLE, metavar="N",
                    help="Codes per motion message. Each message costs ~93 B of SCTP/DTLS/"
                         "UDP/IP headers plus a ~93 B SACK back, so N > 1 cuts the on-wire "
@@ -1134,7 +1171,11 @@ def parse_args(argv=None):
                    help="Never hold a code back longer than this for a bundle "
                         "(caps N for slow cameras)")
     g.add_argument("--no-bundle-delta", action="store_true",
-                   help="Bundle packets as they are instead of delta-coding them")
+                   help="Bundle packets as they are instead of delta-coding them (format Q)")
+    g.add_argument("--bundle-format", choices=("Q", "R"), default=DEFAULT_BUNDLE_FORMAT,
+                   help="R: arithmetic-coded with frozen tables, about half the payload of Q; "
+                        "sent to peers that announce R, others get Q. "
+                        "Q: Exp-Golomb deltas (older clients)")
     g.add_argument("--preview-self", action=argparse.BooleanOptionalAction, default=None,
                    help="Render your own avatar locally so you see what others see "
                         "(one extra render per frame; toggle with P in the call; "
@@ -1142,7 +1183,11 @@ def parse_args(argv=None):
     g.add_argument("--self-preview-fps", type=float, default=4.0,
                    help="Cap on your own avatar's render rate while others' faces are "
                         "being drawn, so the preview does not slow them down (0 = no cap)")
-    g.add_argument("--reference-quality", type=int, default=90, help="JPEG quality")
+    g.add_argument("--reference-format", choices=("jpeg", "avif"), default="jpeg",
+                   help="Reference image format. avif: ~45 %% fewer bytes than JPEG q90 at "
+                        "the same SSIM; every peer must run a client from 7 Dec 2026 or later")
+    g.add_argument("--reference-quality", type=int, default=None,
+                   help="Reference image quality (default: JPEG 90, AVIF 80)")
     g.add_argument("--reference-max-dim", type=int, default=640,
                    help="Reference frames are shrunk to this longest side before sending")
     g.add_argument("--tile", type=int, default=384, help="Tile size in the grid")

@@ -34,7 +34,80 @@ cd "D:\FYP\New folder"
 | `opus_codec.py` | Opus 24 kHz / 20 ms |
 | `ui.py` | lobby (with enrollment) and call window (PySide6) |
 | `selftest.py` | offline checks |
+| `headless.py` | `--headless`: the call without a window; logs stats, saves frames, writes a JSON summary |
 | `_fallbacks.py` | stand-ins used **only** if `semface.code.packet`, `semface.render` or the tracker can't be imported |
+
+Motion bundling is in `semface/code/bundle.py`.
+
+## Run: the real call on two laptops (RTX 2050 + RTX 4060)
+
+Verified on one laptop on 7 Dec 2026, with the guest run exactly as the 4060 kit runs it (`outputs/app_smoke/kit_guest_loopback/`). The two-laptop call itself has not been run yet.
+
+Scripts: `tools\call_host.ps1`, `tools\call_firewall.ps1`, and the kit's `call_4060.ps1`. They do what is written below.
+
+**0. Same network.** Put both laptops on the same Wi-Fi or phone hotspot.
+- On laptop 1, run `ipconfig` and note the Wi-Fi IPv4 address: `<L1_IP>`, e.g. `192.168.43.20`.
+- Its first three parts are the prefix for `--ice-ip`, e.g. `192.168.43.`. Use the same prefix on both laptops.
+- `--ice-ip` keeps ICE away from the VPN, Tailscale, Hyper-V and VMware adapters that laptop 1 has.
+
+**1. Firewall.** Once, in an **administrator** PowerShell, on **both** laptops, in the folder that holds `.venv`:
+
+```powershell
+$base = & .\.venv\Scripts\python.exe -c "import sys; print(sys._base_executable)"
+New-NetFirewallRule -DisplayName "SemFace venv python" -Direction Inbound -Action Allow -Profile Any -Program (Resolve-Path .\.venv\Scripts\python.exe).Path
+New-NetFirewallRule -DisplayName "SemFace base python" -Direction Inbound -Action Allow -Profile Any -Program $base
+# laptop 1 only: signaling 8765 and relay 8770
+New-NetFirewallRule -DisplayName "SemFace ports" -Direction Inbound -Action Allow -Profile Any -Protocol TCP -LocalPort 8765,8770
+# afterwards, on both:  Remove-NetFirewallRule -DisplayName "SemFace*"
+```
+
+- A Python 3.11 venv's `python.exe` re-launches the base interpreter, so both executables need the rule.
+- Hotspots come up as "Public" networks, hence `-Profile Any`.
+- To check from laptop 2: `Test-NetConnection <L1_IP> -Port 8765`.
+
+**2. Laptop 1 (RTX 2050, this repo, the host).** Open three PowerShell windows in `D:\FYP\New folder`, each with `.\.venv\Scripts\Activate.ps1`:
+
+```powershell
+python -m semface.app.signaling                 # 1: signaling, 0.0.0.0:8765
+python -m semface.server --fake-models          # 2: optional audio relay, 0.0.0.0:8770 (no GPU, no translation)
+python -m semface.app.client --room fyp --name Sithum --renderer gagavatar --stun --ice-ip 192.168.43. `
+    --relay ws://127.0.0.1:8770/v1/conf --voice-transport ws --hear original     # 3: the client
+```
+
+- The lobby opens for enrolment, with neutral calibration on the neutral pose.
+- With `--renderer gagavatar` the client then **tracks your neutral frame itself** (`--send-tracked`, on by default). It sends the tracked parameters (~35 KB, once) with the JPEG, so laptop 2 needs no face tracker.
+  - The first time this takes 1–3 minutes on the loading screen and needs ~2.8 GB of VRAM. After that it is cached.
+- `P` toggles your self-preview. While a remote face is being drawn, it is limited to 4 fps and to a third of the GPU.
+- `--no-preview-self` gives the whole GPU to laptop 2's face.
+
+**3. Laptop 2 (RTX 4060, the kit).** It has no GAGAvatar_track, so it appears as a pre-tracked identity driven by its own webcam:
+
+```powershell
+cd C:\semface_kit\repo
+$env:TORCH_HOME = "C:\semface_kit\torch_home"
+..\.venv\Scripts\python.exe -m semface.app.client --room fyp --name Friend --renderer gagavatar `
+    --avatar ..\refs\s42_tracked.pt --signaling ws://<L1_IP>:8765/ws --stun --ice-ip 192.168.43. `
+    --relay ws://<L1_IP>:8770/v1/conf --voice-transport ws --hear original
+```
+
+- There is no lobby. The neutral face is measured on your first second of camera, so look at the screen with a relaxed face.
+- Laptop 1 shows s42 moving like you, and laptop 2 shows laptop 1's real face.
+
+**Without audio:** replace the last three flags with `--no-audio` on both laptops and skip window 2. Then nothing needs PyOgg, sounddevice or the relay. With audio, both people should wear headphones.
+
+**Later, through the GPU server:** run the relay there (`setup/app.md` §5) and point `--relay` at it, with an SSH tunnel and `ws://127.0.0.1:8770/v1/conf`. Translation then works with `--hear es` and the like.
+
+**The 4060 laptop's packages,** beyond torch/torchvision/numpy/pillow/av/tqdm, pinned to the RTX 2050 venv. All are prebuilt Windows wheels, so no build tools are needed. Never also install `opencv-python`.
+
+```
+pip install aiortc==1.15.0 aioice==0.15.1 aiohttp==3.14.3 cryptography==51.0.1 pyOpenSSL==26.5.1 pylibsrtp==1.1.0 PySide6==6.12.0 mediapipe==0.10.35 opencv-contrib-python==5.1.0.95 sounddevice==0.5.6 PyOgg==0.6.14a1 soxr==1.2.0
+```
+
+MediaPipe needs only that package and `weights/mediapipe/face_landmarker.task` (3.7 MB). PyOgg ships `opus.dll`.
+
+**If the call stays at "connecting…":**
+- Check the firewall rules first, then the `--ice-ip` prefix.
+- Both laptops need this version of `peer.py`. With cryptography ≥ 46 (OpenSSL 3.5+) aiortc 1.15 offers DTLS 1.3, whose 1.6 KB ClientHello it truncates to 1500 bytes, so the handshake never finishes. `peer.py` pins DTLS 1.2.
 
 ## Run: two clients on one Windows machine, without the relay
 
@@ -145,11 +218,99 @@ Peer-to-peer datachannels (`peer.py`):
 |---|---|---|---|
 | 1 | ctrl | reliable, ordered | JSON hello (name, renderer) / bye |
 | 2 | blob | reliable, ordered | the reference set |
-| 3 | motion | unreliable, unordered | 'S' SemanticCode packets |
+| 3 | motion | unreliable, unordered | 'S' SemanticCode packets, or 'R' / 'Q' bundles of N of them (`--bundle N`, `--bundle-format`) |
+
+The reference set may end with a **tracked-avatar item**:
+- layout: `b"SFAV"` | version 1 | `.npz` with `image_jpeg`, `shapecode[300]` and `transform_matrix[3x4]`;
+- it is GAGAvatar_track's output for the sender's neutral frame, so the receiver calls `build_from_tracked` and needs no tracker;
+- it is loaded with `allow_pickle=False`, and receivers whose renderer cannot use it ignore it.
+
+### Bundling and what goes on the wire
+
+aiortc puts every datachannel message in its own SCTP packet, DTLS record and UDP datagram. Per message, on IPv4:
+- forward: SCTP 12 + DATA chunk 16 (padded to 4) + DTLS 13 + AES-GCM 24 + UDP 8 + IP 20 = **93 B + the message**;
+- back: a **93 B SACK** for every message.
+
+The sources are in `semface/code/bundle.py`. A 74 B packet at 25 fps therefore costs about 3.7× its own size. `--bundle N` (default 3) sends N consecutive codes per message:
+- the 'Q' format is a 9 B header, then for each code its dt, flags and a body;
+- bodies after the first are delta-coded with Exp-Golomb, ~20 B instead of 64.
+- **'R' (default since 7 Dec 2026)** has the same 9 B header, with a table tag in place of the version byte, then one range-coded stream (`semface/code/static_coder.py`):
+  - the probabilities are **frozen tables** (`semface/code/tables/motion_r1.npz`, 5.6 KB), fitted on webcam codes by `tools/fit_motion_tables.py`;
+  - nothing adapts across messages, so every bundle still decodes on its own;
+  - there are separate tables for intra pose, intra blend, pose deltas (first and second order) and blend deltas (by the previous value);
+  - decoding gives the same packets, byte for byte, as 'Q';
+  - a lone code is wrapped too: about 38 B instead of 74.
+- Peers announce `motion_formats` and `motion_tables` (the tag) in their hello. A sender re-codes 'R' as 'Q' for peers that did not announce 'R' with the same tables, such as older clients and the 4060 kit built before 7 Dec. `--bundle-format Q` turns 'R' off.
+
+The receiver plays bundles out at their capture cadence (`media.VideoPlayout`). Every code therefore arrives **(N−1) × 40 ms later at 25 fps**, and no frame is skipped. Single 'S' packets are still accepted, so `--bundle 1` matches older clients.
+
+Without audio the render loop aims at the playout playhead itself (`media.render_aim`). It looks ahead only by the part of a render that exceeds a frame period, so only a GPU that cannot keep up looks ahead. Before 7 Dec it looked a whole render time ahead (plus 10 ms of slack), which made each bundle's second code due the moment the bundle landed. The first code was then never drawn: 1 of 3 codes was lost with the student refiner and 2 of 3 with the teacher. Measured live on the RTX 2050 (GAGAvatar receiver, headless, 25 codes/s from `d11_512.y4m`, 60 s, `outputs/app_smoke/live_*`):
+
+| receiver | before | after |
+|---|---|---|
+| student refiner, N=3 | 16.7 fps, 1/3 of codes skipped | **24.9 fps, 0 skipped**, latency p50 124 ms |
+| student refiner, N=1 | – | 25.0 fps, 0 skipped, 44 ms |
+| teacher, N=3 | 8.3 fps | 9.6 fps (GPU-bound), 172 ms |
+
+Measured between two headless clients on one laptop, 25 codes/s from `d11_512.y4m`, stub renderers, 40 s windows (`outputs/app_smoke/wire_n*/`):
+- "measured on wire" is the DTLS transport's own byte and datagram counters plus 28 B of UDP/IP per datagram;
+- latency is from capture to rendered (same clock).
+
+| N | msg/s | bytes/msg | packets kbps | payload kbps | on wire A→B | SACKs B→A | **total on wire** | latency p50 / p95 |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 24.8 | 74 | 14.7 | 14.7 | 35.4 | 20.3 | **55.7** | 36 / 65 ms |
+| 2 | 12.5 | 107 | 14.8 | 10.7 | 21.9 | 11.2 | **33.1** | 60 / 79 ms |
+| 3 | 8.3 | 138 | 14.8 | 9.2 | 17.4 | 8.0 | **25.4** | 90 / 117 ms |
+| 5 | 5.0 | 202 | 14.8 | 8.1 | 13.7 | 5.6 | **19.3** | 165 / 197 ms |
+| 3, no delta | 8.3 | 209 | 14.8 | 14.0 | 22.3 | 8.1 | **30.4** | 92 / 118 ms |
+
+- The header model agrees with the counters: at N=1 it predicts 52.1 kbps against 55.7 measured. The rest is the ctrl channel's clock pings and SCTP heartbeats.
+- Codec bitrates in the report count payload only, as codec bitstreams do. The arithmetic-coded rate (`semface/code/rate.py`) is lower still.
+
+**'Q' against 'R'** (7 Dec 2026). Same set-up: 25 codes/s from `d11_512.y4m`, stub renderers, CPU only, 45 s windows (`outputs/app_smoke/rwire/`, N=1 re-run back to back in `rwire2/`). Another job was loading the machine, so latencies are noisier than above.
+
+| format | N | msg/s | bytes/msg | payload kbps | on wire A→B | SACKs B→A | **total on wire** | latency p50 / p95 |
+|---|---|---|---|---|---|---|---|---|
+| Q | 1 | 25.0 | 74 | 14.8 | 35.6 | 20.4 | **56.1** | 28 / 38 ms |
+| R | 1 | 25.0 | 45 | **9.0** | 29.7 | 20.4 | **50.1** | 25 / 33 ms |
+| Q | 2 | 12.4 | 107 | 10.6 | 21.8 | 11.1 | **32.9** | 80 / 115 ms |
+| R | 2 | 12.3 | 71 | **7.0** | 18.1 | 11.0 | **29.0** | 75 / 101 ms |
+| Q | 3 | 8.0 | 139 | 8.9 | 16.8 | 7.8 | **24.6** | 120 / 156 ms |
+| R | 3 | 8.3 | 95 | **6.3** | 14.4 | 8.0 | **22.4** | 102 / 107 ms |
+| Q | 5 | 5.0 | 202 | 8.1 | 13.7 | 5.6 | **19.2** | 189 / 201 ms |
+| R | 5 | 5.0 | 142 | **5.7** | 11.3 | 5.5 | **16.8** | 183 / 189 ms |
+
+- 'R' cuts the payload by 29–39 %. The on-wire total falls by only 2–4 kbps, because the per-message headers and SACKs (~186 B) dominate.
+- Coding costs ~0.2 ms per 3-code bundle each way in pure Python, so latency does not change.
+- Offline, on held-out codes, 'R' needs 185 bits per code at N=3 against 323 for 'Q' (161 against 273 at N=5); `tools/fit_motion_tables.py` prints the table. Live d11 codes cost a little more than offline, because the app calibrates on one reference frame.
+
+## Headless runs and measurements
+
+`--headless` runs the real app without any window, for tests, measurements or an unattended receiver. It needs `--reference`, `--reference-from-video` or `--avatar`.
+
+```powershell
+python -m semface.app.client --headless --room t --name B --renderer gagavatar --camera -1 --reference me.jpg `
+    --no-audio --stun --duration 60 --frames-out outputs\app_smoke\run --stats-json outputs\app_smoke\run\B.json
+```
+
+- Every `--stats-every` seconds it prints one line per peer:
+  - codes and messages per second, both ways;
+  - payload and measured on-wire kbps;
+  - render fps and ms;
+  - latency p50;
+  - skipped codes (received but never drawn, because a newer one was due) and lost codes.
+- It saves every `--save-every`'th rendered frame (and, when sending, camera frame) as PNG, named by capture `t_ms`.
+- The JSON summary covers a window that opens `--warmup` s after the peer's avatar is ready.
+- **Latency** is capture to drawn. Each client pings the others on the ctrl channel every 2 s and keeps the clock offset of the shortest round trip, so the HUD's `latency` works across two laptops too. Add about 17 ms for the GUI's 30 fps refresh.
 
 Reference set, one chunk at a time (`protocol.py`):
 `'B' | version 2 | set_id u8 | index u8 | count u8 | chunk u16 | total u16 | ≤8 KiB`.
 A new `set_id` drops a half-received older set.
+
+Reference images are JPEG q90 by default. `--reference-format avif` sends AVIF q80 instead:
+- on 9 lossless 512² test faces (d11, d13, s18) it is **~45 % smaller** at the same SSIM as JPEG q90 (19.5 KB against 36.5 KB on average), and ArcFace identity to the original is the same (0.996–0.998 for both); see `tools/ref_codecs.py`;
+- WebP saves only ~10 % at equal SSIM, so it is not offered;
+- receivers decode any format PIL opens (OpenCV first, then PIL). Clients older than 7 Dec 2026 read only JPEG, so use AVIF only when every peer is up to date.
 
 Relay voice channel (WebSocket, or WebRTC to the server). The format is defined by
 `semface/server/protocol.py`:
@@ -167,6 +328,8 @@ python -m semface.app.selftest                    # wire, A/V sync, Opus, codec 
 python tests/test_app_codec.py                    # mouth merge + cross-fade, jitter, sender flags
 python tests/test_app_protocol.py                 # multi-frame reference reassembly
 python tests/test_app_relay.py                    # 'V'/'M' routing to the right speaker's face
+python tests/test_app_transport.py                # bundles in, playout, clock sync, tracked avatar, ICE filter, DTLS 1.2
+python tests/test_code_bundle.py                  # the 'Q' bundle format, Bundler, wire model
 ```
 
 The three test files need only numpy (and Pillow for the stub). They also run under pytest.
@@ -179,5 +342,11 @@ The three test files need only numpy (and Pillow for the stub). They also run un
   only in the lobby.
 - The renderer is shared and locked. While a newcomer's avatar is being built
   (about 1 s for neural renderers), the other tiles pause.
-- `R` sends a keyframe. Nothing recalibrates on the receiver: SemanticCodes are
-  absolute, not relative to a neutral frame as in FOMM.
+- `R` sends a keyframe. Nothing recalibrates on the receiver: expression is
+  sent relative to the sender's neutral face (calibrated at the sender).
+- **GAGAvatar with its own refiner (the teacher) at ~10 fps on the RTX 2050** draws
+  the newest due code and skips the rest: about 15 of 25 codes/s are skipped, and
+  nothing queues. With the trained fast refiner (`--refiner-ckpt`) it draws all 25.
+  - The self-preview takes at most 4 fps and a third of the GPU while others' faces are drawn.
+  - With another job on the GPU, renders took 250–280 ms (2–4 fps) and the latency was 300–460 ms.
+- After `I` (change reference), a sender with GAGAvatar_track re-tracks; one without it (the 4060 kit) sends images only, which a tracker-less receiver cannot build.

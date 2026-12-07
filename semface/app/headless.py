@@ -224,7 +224,8 @@ class HeadlessRunner:
         a = self.args
         out = {"name": a.name, "room": a.room, "renderer": a.renderer,
                "fp16": a.fp16 if a.renderer == "gagavatar" else None,
-               "bundle": a.bundle, "bundle_delta": not a.no_bundle_delta,
+               "bundle": a.bundle, "bundle_format": self.app.bundler.fmt,
+               "bundle_delta": not a.no_bundle_delta,
                "bundle_max_ms": a.bundle_max_ms, "fps_cap": a.fps,
                "video": a.video, "calibrated": self.app.sender is not None
                and self.app.sender.calibration is not None,

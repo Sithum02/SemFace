@@ -30,7 +30,7 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
-from semface.code.bundle import BUNDLE_MAGIC, split_message
+from semface.code.bundle import BUNDLE_MAGIC, RBUNDLE_MAGIC, split_message
 from semface.code.calibration import NeutralCalibration
 from semface.code.channels import MOUTH_ARTICULATION, MOUTH_ARTICULATION_IDX
 from semface.code.semantic_code import FLAG_KEYFRAME, FLAG_NO_FACE, SemanticCode
@@ -420,7 +420,7 @@ class ReceiverCodec:
         codes = [c for c in map(self.on_packet, packets) if c is not None]
         if codes:
             self.messages += 1
-            self.playout.note(codes[0].t_ms, codes[-1].t_ms)
+            self.playout.note(codes[0].t_ms, codes[-1].t_ms, count=len(codes))
         return codes
 
     @property
@@ -510,6 +510,33 @@ def load_reference_rgb(path: str) -> np.ndarray:
         return np.asarray(Image.open(path).convert("RGB"))
 
 
+# Reference image formats the sender can use, with their default quality.
+# AVIF q80 matches JPEG q90's SSIM at ~54 % of the bytes on 512² faces, with
+# the same ArcFace identity (tools/ref_codecs.py). Receivers decode anything
+# PIL opens, but clients older than 7 Dec 2026 read only JPEG (OpenCV cannot
+# decode AVIF), so JPEG stays the default.
+REFERENCE_FORMATS = {"jpeg": 90, "avif": 80}
+
+
+def encode_reference_image(rgb: np.ndarray, max_dim: int = 640, quality: Optional[int] = None,
+                           fmt: str = "jpeg") -> bytes:
+    """Compress one reference frame for the one-time transfer, as JPEG
+    (OpenCV) or AVIF (Pillow). `quality` None: the format's default."""
+    if fmt not in REFERENCE_FORMATS:
+        raise ValueError(f"reference format must be one of {sorted(REFERENCE_FORMATS)}")
+    q = REFERENCE_FORMATS[fmt] if quality is None else int(quality)
+    if fmt == "jpeg":
+        return encode_reference_jpeg(rgb, max_dim=max_dim, quality=q)
+    import io
+
+    from PIL import Image
+    img = Image.fromarray(np.asarray(rgb, np.uint8))
+    img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+    out = io.BytesIO()
+    img.save(out, "AVIF", quality=q, speed=6)
+    return out.getvalue()
+
+
 def encode_reference_jpeg(rgb: np.ndarray, max_dim: int = 640, quality: int = 90) -> bytes:
     """JPEG-compress one reference frame for the one-time transfer."""
     try:
@@ -535,17 +562,26 @@ def encode_reference_jpeg(rgb: np.ndarray, max_dim: int = 640, quality: int = 90
 
 
 def decode_reference_jpeg(data: bytes) -> np.ndarray:
+    """A reference image -> RGB: JPEG through OpenCV, anything else (AVIF,
+    WebP, PNG, ...) that PIL opens. Raises ValueError if neither can."""
+    bgr = None
     try:
         import cv2
+        bgr = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
     except ImportError:
-        import io
+        pass
+    if bgr is not None:
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    import io
 
-        from PIL import Image
+    from PIL import Image
+    try:
         return np.asarray(Image.open(io.BytesIO(data)).convert("RGB"))
-    bgr = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
-    if bgr is None:
-        raise ValueError("corrupt reference JPEG")
-    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    except Exception as exc:
+        raise ValueError(f"corrupt or unsupported reference image ({exc})") from exc
+
+
+decode_reference_image = decode_reference_jpeg
 
 
 # ── tracked avatar (sender-side tracking) ────────────────────────────────────
@@ -641,7 +677,8 @@ __all__ = [
     "is_tracked_item", "split_reference_set", "TRACKED_MAGIC",
     "SenderCodec", "ReceiverCodec", "MouthTrack", "merge_mouth", "to_display_bgr",
     "make_renderer", "make_tracker", "encode_packet", "decode_packet", "decode_mouth",
-    "PACKET_MAGIC", "BUNDLE_MAGIC", "RENDERERS", "TRACKERS", "FLAG_NO_FACE", "FLAG_KEYFRAME",
+    "PACKET_MAGIC", "BUNDLE_MAGIC", "RBUNDLE_MAGIC", "RENDERERS", "TRACKERS", "FLAG_NO_FACE", "FLAG_KEYFRAME",
     "load_reference_rgb", "encode_reference_jpeg", "decode_reference_jpeg",
+    "encode_reference_image", "decode_reference_image", "REFERENCE_FORMATS",
     "calibration_from_images",
 ]

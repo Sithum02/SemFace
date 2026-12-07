@@ -3,7 +3,6 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-import librosa
 import numpy as np
 import soundfile as sf
 
@@ -14,6 +13,7 @@ ASR_SAMPLE_RATE = 16_000
 
 def load_audio(path: str | Path, sample_rate: int = ASR_SAMPLE_RATE) -> np.ndarray:
     """Load any audio file as mono float32 at `sample_rate`."""
+    import librosa      # lazy: the relay's --fake-models mode runs without it
     wav, _ = librosa.load(str(path), sr=sample_rate, mono=True)
     return wav.astype(np.float32)
 
@@ -28,6 +28,7 @@ def save_audio(path: str | Path, wav: np.ndarray, sample_rate: int) -> Path:
 def resample(wav: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
     if orig_sr == target_sr:
         return wav
+    import librosa
     return librosa.resample(wav, orig_sr=orig_sr, target_sr=target_sr)
 
 

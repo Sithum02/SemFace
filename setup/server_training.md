@@ -5,6 +5,11 @@ This turns HDTF into training records (`train/data/`, see `docs/PLAN.md` §3, jo
 - **Server:** Ubuntu 24.04, Python 3.12, no sudo, no conda. 40 cores, 93 GB RAM.
 - **GPUs:** 2× Quadro RTX 6000 24 GB + 1× Quadro RTX 5000 16 GB, all Turing sm_75 (no bf16).
 - **Shared account** `pasindu` (4 people). Check the GPUs, the CPU load and the disk before you start anything.
+- **Storage: everything big goes on `/mnt/pasindu_drive`** (the team's request, 7 Dec). The `~/semface*` paths below are symlinks to it, so the commands stay the same. Do this once, together with `setup/server.md`:
+  ```bash
+  for d in semface semface_hf semface_data semface_libs; do mkdir -p /mnt/pasindu_drive/$d; [ -e ~/$d ] || ln -s /mnt/pasindu_drive/$d ~/$d; done
+  mkdir -p /mnt/pasindu_drive/uv_cache && export UV_CACHE_DIR=/mnt/pasindu_drive/uv_cache   # export in every session, not in ~/.bashrc (shared)
+  ```
 
 ## What runs where, and what it costs
 

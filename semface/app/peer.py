@@ -10,7 +10,7 @@ the layout without DCEP round-trips:
   id 1  ctrl    reliable, ordered      JSON control messages
   id 2  blob    reliable, ordered      the reference-frame set (several JPEGs)
   id 3  motion  unreliable, unordered  SemanticCode packets ('S') or bundles of
-                                       several ('Q', semface/code/bundle.py),
+                                       several ('Q' or 'R', semface/code/bundle.py),
                                        drop on loss
 
 Audio is not carried here: it goes through the relay server as Opus
@@ -29,10 +29,10 @@ from aiortc import (RTCConfiguration, RTCIceCandidate, RTCIceServer,
 from aiortc.sdp import candidate_from_sdp, candidate_to_sdp
 
 from . import protocol as P
-from .codec import BUNDLE_MAGIC, PACKET_MAGIC
+from .codec import BUNDLE_MAGIC, PACKET_MAGIC, RBUNDLE_MAGIC
 from .media import RateMeter
 
-MOTION_MAGICS = (PACKET_MAGIC, BUNDLE_MAGIC)
+MOTION_MAGICS = (PACKET_MAGIC, BUNDLE_MAGIC, RBUNDLE_MAGIC)
 
 DTLS1_2_VERSION = 0xFEFD          # OpenSSL's constant; pyOpenSSL does not export it
 

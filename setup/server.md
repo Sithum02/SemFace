@@ -6,7 +6,14 @@ university GPU server and listens on **port 8770** at `ws://<host>:8770/v1/conf`
 - **Server:** Ubuntu 24.04, `ssh pasindu@192.248.10.120`, no sudo, no conda, Python 3.12 only (we use a uv-managed 3.11).
 - **GPUs:** 2× Quadro RTX 6000 24 GB + 1× Quadro RTX 5000 16 GB. All three are Turing (sm_75), so there are **no bf16 tensor cores** and no FlashAttention-2.
 - **Shared account:** all four team members log in as `pasindu`. Everything below lives in its own folders (`~/semface`, `~/semface_hf`) so it does not touch teammates' files. Check `nvidia-smi` before choosing GPUs.
-- **Disk:** about 134 GB free, shared. This setup needs about 16 GB: venv ~8 GB, models ~7 GB, LAM ~1.5 GB.
+- **Disk:** about 134 GB free in `~`, shared. This setup needs about 16 GB: venv ~8 GB, models ~7 GB, LAM ~1.5 GB.
+- **Storage: use `/mnt/pasindu_drive`**, as the team asked (7 Dec). The real folders live there, and `~/semface` and `~/semface_hf` are symlinks to them, so every command below works unchanged. Run this once:
+  ```bash
+  mkdir -p /mnt/pasindu_drive/semface/samples /mnt/pasindu_drive/semface_hf /mnt/pasindu_drive/uv_cache
+  [ -e ~/semface ] || ln -s /mnt/pasindu_drive/semface ~/semface
+  [ -e ~/semface_hf ] || ln -s /mnt/pasindu_drive/semface_hf ~/semface_hf
+  ```
+  In every server session, run `export UV_CACHE_DIR=/mnt/pasindu_drive/uv_cache` before any `uv` command. The cache must be on the same disk as the venv so uv hard-links instead of copying. Do not put this in `~/.bashrc`: the account is shared.
 
 Run the laptop steps in **PowerShell** and the server steps in **bash** (over `ssh`). If your ssh config already uses the group key, drop `-i D:\FYP\pasidu_220424B`.
 
@@ -74,6 +81,8 @@ cat > ~/semface/env.sh <<'EOF'
 cd ~/semface
 source .venv/bin/activate
 export HF_HOME=$HOME/semface_hf
+export UV_CACHE_DIR=/mnt/pasindu_drive/uv_cache
+export PATH=$HOME/.local/bin:$PATH
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export LD_LIBRARY_PATH="$(python -c 'import nvidia.cublas, nvidia.cudnn; print(list(nvidia.cublas.__path__)[0] + "/lib:" + list(nvidia.cudnn.__path__)[0] + "/lib")')${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 EOF

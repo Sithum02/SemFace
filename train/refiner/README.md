@@ -135,3 +135,27 @@ python -c "import torchvision; torchvision.models.vgg16(weights='IMAGENET1K_V1')
 ```
 
 Or use `alexnet(weights='IMAGENET1K_V1')` for LPIPS-Alex (233 MB), which `evaluate.py` uses. After that, `--perceptual auto` picks it up.
+
+## v2 (7 Dec 2026): more identities
+
+v2 resumed v1's checkpoint (step 14,189) and trained another 3 h on the laptop RTX 2050, to step 58,054 (0.25 s/step, peak VRAM 2.9 GB). The exact command is in `outputs/train/refiner/base_v2/command.txt`.
+
+- **Added identities:** 16 references of 13 new people, all public LivePortrait example assets (`assets/examples/` of a local LivePortrait checkout): stills `driving/d8.jpg`, `d9.jpg`, `d19.jpg`, and frames of `source/s29.mp4`, `s32.mp4` and `driving/d0`, `d3` (×2), `d6`, `d9`, `d10` (×2), `d12`, `d14`, `d18`, `d20` (`.mp4`). That makes 36 training avatars in all; v1 had 20.
+- **Held out:** `s5.jpg` (v1's hold-out), `driving/d30.jpg`, `driving/d19.mp4#136` and `source/s20.mp4#135`. None of them was trained on, by v1 or v2.
+- **Changed flags:**
+  - `--gs-device cpu`: 36 avatars on the GPU would hit the 4 GB limit.
+  - The network is blocked through `HTTPS_PROXY=http://127.0.0.1:9` and `HF_HUB_OFFLINE=1`, so `torch.hub` uses the cached DINOv2 code.
+
+**Evaluation** with `evaluate.py`, 16 samples per reference, seed 123, PSNR / L1 against the teacher:
+
+| | unseen (4 hold-outs) | s5 | d30 | d19 | s20 | seen (s7, s42) |
+|---|---|---|---|---|---|---|
+| v1 | 25.86 dB / 0.0204 | 25.11 | 24.17 | 23.64 | 30.53 | 28.39 dB / 0.0165 |
+| **v2** | **26.39 dB / 0.0187** | 25.49 | 24.29 | 24.89 | 30.90 | **29.74 dB / 0.0137** |
+
+- v2 is better on every reference: +0.5 dB on unseen faces and +1.35 dB on seen ones. SSIM is 0.916 unseen and 0.945 seen.
+- **Decision:** v2 is now `weights/refiner/student_base.pt`. v1 is kept as `student_base_v1.pt`, and the raw export as `student_base_v2.pt`.
+- The architecture is the same as v1, so the speed is unchanged.
+- The in-training unseen validation (1 sample per hold-out, so noisy) peaked around 27.3 dB at steps 30–40k and ended at 26.6 dB.
+- More identities (HDTF on the server or Kaggle) remain the main lever for unseen faces.
+- Grids: `outputs/refiner/eval_v{1,2}_{seen,unseen}.png`.

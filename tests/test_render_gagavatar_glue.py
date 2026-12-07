@@ -132,3 +132,28 @@ def test_gagavatar_adapter_glue(fake_repo, tmp_path):
     held = r.render(av, SemanticCode(0, np.zeros(6), np.zeros(52), flags=FLAG_NO_FACE))
     assert np.array_equal(held, out2)
     assert not hasattr(r.model, "_gs_params")         # cache lives in the avatar, not the model
+
+
+def test_fp16_overflow_frames_are_redone_in_fp32():
+    """The teacher refiner overflows fp16 on a few strong expressions: those
+    samples (only those) must come back finite, recomputed in fp32."""
+    from types import SimpleNamespace
+    from semface.render.gagavatar import GAGAvatarRenderer
+
+    def upsampler(x):                      # NaN for sample 1, but only under autocast
+        y = x[:, :3] * 1.0
+        if torch.is_autocast_enabled("cuda"):
+            y = y.clone()
+            y[x[:, 0, 0, 0] > 0.5] = float("nan")
+        return y
+
+    r = GAGAvatarRenderer(fp16=True)
+    r._loaded, r.torch, r.student, r.model = True, torch, None, SimpleNamespace(upsampler=upsampler)
+    raw = torch.zeros(3, 32, 8, 8, device="cuda")
+    raw[1, 0] = 0.9
+    out = r.refine(raw)
+    assert torch.isfinite(out).all()
+    assert torch.allclose(out[1].float(), raw[1, :3])
+    assert r.fp16_fallbacks == 1
+    r.refine(torch.zeros(2, 32, 8, 8, device="cuda"))   # all finite: no fallback
+    assert r.fp16_fallbacks == 1

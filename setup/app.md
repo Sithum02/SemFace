@@ -35,6 +35,9 @@ Notes:
   `opencv-python-headless`.
 - The same list is in `semface/app/requirements.txt`, with lower bounds instead
   of pins: `pip install -r semface\app\requirements.txt`.
+- The **local audio relay** (`python -m semface.server --fake-models`, which
+  `tools\call_host.ps1 -Audio` starts) also needs librosa, on the host laptop only:
+  `pip install "librosa==0.11.0"`. Without it the relay crashes at start-up.
 
 ## 3. Tracker and renderers (installed separately)
 

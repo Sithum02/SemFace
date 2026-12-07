@@ -104,6 +104,10 @@ if (Test-Path weights\refiner\student_random.pt) {
   Write-Host "== same, refiner as a CUDA graph =="
   & $py bench\bench_renderer.py --renderer gagavatar --ref ..\refs\s7.jpg --tracked ..\refs\s7_tracked.pt --frames $Frames --fp16 --refiner-ckpt weights\refiner\student_random.pt --refiner-cuda-graph --out "$res\student_s7_fp16_graph.json" 2>&1 | ForEach-Object { "$_" } | Tee-Object -Append "$res\log.txt"
 }
+if (Test-Path weights\refiner\student_base.pt) {
+  Write-Host "== TRAINED fast refiner, s42, fp16 (+ an mp4 to judge quality) =="
+  & $py bench\bench_renderer.py --renderer gagavatar --ref ..\refs\s42.jpg --tracked ..\refs\s42_tracked.pt --frames $Frames --fp16 --refiner-ckpt weights\refiner\student_base.pt --mp4 --out "$res\trained_s42_fp16.json" 2>&1 | ForEach-Object { "$_" } | Tee-Object -Append "$res\log.txt"
+}
 if (Test-Path bench\bench_refiner_candidates.py) {
   Write-Host "== refiner candidates (random weights) =="
   & $py bench\bench_refiner_candidates.py --with-teacher --cuda-graph --out "$res\refiner_candidates.json" 2>&1 | ForEach-Object { "$_" } | Tee-Object -Append "$res\log.txt"
@@ -195,7 +199,8 @@ CALL_PS1 = r"""# SemFace kit: join the call from this (4060) laptop as a pre-tra
 # driven by this laptop's webcam. The host laptop prints the exact command with its IP.
 #   powershell -ExecutionPolicy Bypass -File .\call_4060.ps1 -Server 192.168.43.20 [-Audio] [-Avatar s7]
 param([Parameter(Mandatory = $true)][string]$Server, [switch]$Audio, [string]$Avatar = "s42",
-      [string]$Name = "Guest", [string]$Room = "fyp")
+      [string]$Name = "Guest", [string]$Room = "fyp", [switch]$Teacher,
+      [string]$Hear = "original", [string]$Speaks = "en")
 $ErrorActionPreference = "Stop"
 $env:TORCH_HOME = "$PSScriptRoot\torch_home"
 $py = "$PSScriptRoot\.venv\Scripts\python.exe"
@@ -206,8 +211,10 @@ if (-not (Test-NetConnection $Server -Port 8765 -InformationLevel Quiet -Warning
 $prefix = (($Server -split '\.')[0..2] -join '.') + '.'
 $a = @("-m", "semface.app.client", "--room", $Room, "--name", $Name, "--renderer", "gagavatar",
        "--avatar", "..\refs\${Avatar}_tracked.pt", "--signaling", "ws://${Server}:8765/ws", "--stun", "--ice-ip", $prefix)
-if ($Audio) { $a += @("--relay", "ws://${Server}:8770/v1/conf", "--voice-transport", "ws", "--hear", "original") }
+if ($Audio) { $a += @("--relay", "ws://${Server}:8770/v1/conf", "--voice-transport", "ws", "--speaks", $Speaks, "--hear", $Hear) }
 else { $a += "--no-audio" }
+# the trained fast refiner when the kit has one (-Teacher forces GAGAvatar's own, ~4x slower)
+if ((-not $Teacher) -and (Test-Path "weights\refiner\student_base.pt")) { $a += @("--refiner-ckpt", "weights\refiner\student_base.pt") }
 Write-Host "Look at the screen with a relaxed face for the first second (neutral calibration)."
 & $py @a
 """
@@ -217,6 +224,7 @@ README_CALL = """# Optional: a two-laptop SemFace call
 The host laptop (yours) shows the guest as the s42 face, driven by the guest's webcam.
 The guest laptop (this one) shows your own face, rebuilt from about 3 kbps of motion code.
 Both laptops must be on the same Wi-Fi or phone hotspot. Video only by default; add `-Audio` on BOTH for audio (use headphones).
+Keep both laptops **plugged in**: on battery, Wi-Fi power saving delays packets by 100-200 ms now and then, and the face skips frames.
 
 **Guest laptop (this kit), once:**
 1. `powershell -ExecutionPolicy Bypass -File .\\setup_call.ps1` (about 400 MB of packages).
@@ -229,6 +237,11 @@ Both laptops must be on the same Wi-Fi or phone hotspot. Video only by default; 
 1. Host: `powershell -ExecutionPolicy Bypass -File tools\\call_host.ps1`. It prints its IP and the guest's exact command.
    On the first run, enrol with a neutral face; tracking it takes about 40 s once.
 2. Guest: `powershell -ExecutionPolicy Bypass -File .\\call_4060.ps1 -Server <host IP>`
+
+**Translated call (optional):** first start the relay on the GPU server (`setup/server.md` §8, with `--delay 7`). Then:
+- host: `tools\\call_host.ps1 -Relay -Hear es` (the host hears the guest in Spanish);
+- guest: `.\\call_4060.ps1 -Server <host IP> -Audio -Hear en` (the guest hears the host in English).
+The host's SSH tunnel carries both laptops' audio to the server. Use headphones.
 
 **Afterwards, on BOTH laptops (admin):** `call_firewall.ps1 -Remove`. Then delete this whole kit folder from the guest laptop.
 It also holds what the call received (your face's reference crop).

@@ -41,6 +41,37 @@ blend), MSB first, padded to a whole byte; then the 2R residual bytes as they
 are. The orders were chosen on the real webcam codes in outputs/codes/: about
 18-23 bytes per delta entry against 64 plain (most blend channels do not move
 between frames, and a 0 costs one bit).
+
+Bundle 'R' (arithmetic-coded with frozen tables; little-endian header):
+
+    offset size field
+    0      1    magic b"R"
+    1      1    tag of the probability tables (static_coder.MotionTables.tag);
+                a receiver drops a bundle whose tag it does not know
+    2      1    count N (1..255)
+    3      2    seq u16 of the first packet; packet k has seq + k
+    5      4    t_ms u32 of the first packet
+    9      ...  one range-coded stream (static_coder.py) of the N entries:
+                  dt      entries 1+: t_ms minus the previous entry's (signed,
+                          mod 2**32); entry 1 as is, later ones as the change
+                          from the previous dt
+                  header  one bit "flags byte and n_res as predicted" (entry
+                          0: 0 and 0; later: the previous entry's bit depth,
+                          face, no keyframe, same n_res); else both raw
+                  body    no face: nothing. Intra (first face entry, or the
+                          previous one has no face or another bit depth): the
+                          6 pose and 52 blend integers as they are. Otherwise
+                          pose minus the previous entry's (or minus the linear
+                          prediction 2 prev - prev2 when the two previous
+                          entries qualify), blend minus the previous entry's,
+                          with the blend tables picked by the previous value.
+                          Then the 2R residual bytes, raw.
+Intra and delta values, pose and blend, have their own tables, one row per
+channel. Nothing depends on an earlier message: the tables are static. The
+decoded packets are byte-identical to what 'Q' gives. On held-out codes,
+185 bits per code at N=3 against 323 for 'Q' (tools/fit_motion_tables.py);
+live on d11, 95 B per 3-code message against 139. The Bundler sends what
+'Q' would whenever that is not larger, so 'R' never costs more.
 """
 from __future__ import annotations
 
@@ -49,10 +80,14 @@ from typing import Iterable, Optional, Sequence
 
 import numpy as np
 
+from . import static_coder as sc
 from .packet import HEADER_SIZE, N_BLEND, PACKET_MAGIC, _pack_bits, _unpack_bits, packet_size
-from .semantic_code import FLAG_NO_FACE
+from .semantic_code import FLAG_KEYFRAME, FLAG_NO_FACE
 
 BUNDLE_MAGIC = b"Q"
+RBUNDLE_MAGIC = b"R"
+BUNDLE_MAGICS = (BUNDLE_MAGIC, RBUNDLE_MAGIC)
+FORMATS = ("Q", "R")
 BUNDLE_VERSION = 1
 MODE_PLAIN, MODE_DELTA = 0, 1
 MAX_BUNDLE = 255
@@ -62,6 +97,7 @@ _PKT_HDR = struct.Struct("<cBHIBB")         # magic, version, seq, t_ms, flags, 
 _PKT_VERSION = 1
 _BUNDLE_HDR = struct.Struct("<cBBHI")       # magic, version|mode, count, seq0, t0
 BUNDLE_HEADER_SIZE = _BUNDLE_HDR.size       # 9
+# 'R' has the same layout with the table tag in place of version|mode.
 
 N_POSE = 6
 POSE_EG_ORDER = 3       # head pose moves a few 0.01-degree / 1/16384 steps per frame
@@ -332,9 +368,160 @@ def decode_bundle(buf: bytes) -> list[bytes]:
         raise ValueError(f"{len(buf) - o} stray bytes after the bundle")
     return packets
 
+# ── bundle 'R': static arithmetic coding ─────────────────────────────────────
+
+_HDR_KEEP = ~(FLAG_NO_FACE | FLAG_KEYFRAME) & 0xFF
+
+
+def _r_entries(enc, parts, T) -> None:
+    """Code the entries of one bundle with tables T (encoder or counter)."""
+    put, ctx = sc.put_int, sc.blend_ctx
+    KP, KB, KT = sc.K_POSE, sc.K_BLEND, sc.K_TIME
+    prev = prev2 = None                     # (bits, pose, blend) of the face entries before
+    pred_hdr = (0, 0)
+    prev_t = parts[0][1]
+    prev_dt = None
+    for k, (_seq, t_ms, fbyte, n_res, body) in enumerate(parts):
+        if k > 0:
+            dt = _diff32(t_ms, prev_t)
+            if prev_dt is None:
+                put(enc, T.dt[0], dt, KT)
+            else:
+                put(enc, T.dt[1], dt - prev_dt, KT)
+            prev_dt = dt
+        prev_t = t_ms
+        if (fbyte, n_res) == pred_hdr:
+            enc.bit(0, T.hdr, 0 if k == 0 else 1)
+        else:
+            enc.bit(1, T.hdr, 0 if k == 0 else 1)
+            enc.raw(fbyte, 8)
+            enc.raw(n_res, 8)
+        pred_hdr = (fbyte & _HDR_KEEP, n_res)
+        if fbyte & FLAG_NO_FACE:
+            prev = prev2 = None
+            continue
+        bits = _bits_of(fbyte)
+        pose, blend = _body_ints(body, bits)
+        if prev is None or prev[0] != bits:
+            for c in range(N_POSE):
+                put(enc, T.ip[c], pose[c], KP)
+            for c in range(N_BLEND):
+                put(enc, T.ib[c], blend[c], KB)
+            prev2 = None
+        else:
+            pp, pb = prev[1], prev[2]
+            if prev2 is not None:
+                p2 = prev2[1]
+                for c in range(N_POSE):
+                    put(enc, T.dp2[c], pose[c] - 2 * pp[c] + p2[c], KP)
+            else:
+                for c in range(N_POSE):
+                    put(enc, T.dp1[c], pose[c] - pp[c], KP)
+            db = T.db
+            for c in range(N_BLEND):
+                put(enc, db[c][ctx(pb[c])], blend[c] - pb[c], KB)
+            prev2 = prev
+        for byte in _residual(body, bits):
+            enc.raw(byte, 8)
+        prev = (bits, pose, blend)
+
+
+def encode_bundle_r(packets: Sequence[bytes], tables: Optional[sc.MotionTables] = None) -> bytes:
+    """Consecutive motion packets -> one 'R' message (see the module doc).
+    Same checks as encode_bundle."""
+    if not 1 <= len(packets) <= MAX_BUNDLE:
+        raise ValueError(f"a bundle holds 1..{MAX_BUNDLE} packets, got {len(packets)}")
+    T = tables or sc.load_tables()
+    parts = [_split_packet(p) for p in packets]
+    seq0, t0 = parts[0][0], parts[0][1]
+    for k, part in enumerate(parts):
+        if part[0] != (seq0 + k) & 0xFFFF:
+            raise ValueError(f"packet {k} has seq {part[0]}, expected {(seq0 + k) & 0xFFFF}")
+    enc = sc.StaticEncoder()
+    _r_entries(enc, parts, T)
+    return _BUNDLE_HDR.pack(RBUNDLE_MAGIC, T.tag, len(parts), seq0, t0) + enc.finish()
+
+
+def count_bundle_r(packets: Sequence[bytes], counts: sc.CountTables) -> None:
+    """Add the table-slot statistics of one bundle to `counts` (for fitting
+    the tables with exactly the encoder's code path)."""
+    _r_entries(sc.CountingEncoder(), [_split_packet(p) for p in packets], counts)
+
+
+def decode_bundle_r(buf: bytes, tables: Optional[sc.MotionTables] = None) -> list[bytes]:
+    """'R' message -> the motion packets it carries, byte for byte as sent.
+    Raises ValueError on a malformed header, unknown tables or values out of
+    range. A cut or corrupted stream is not always detected (it may decode
+    to other well-formed packets): datachannel messages arrive whole and
+    DTLS authenticates them, so this does not happen on the wire."""
+    buf = bytes(buf)
+    if len(buf) < BUNDLE_HEADER_SIZE or buf[:1] != RBUNDLE_MAGIC:
+        raise ValueError("not a SemFace 'R' motion bundle")
+    T = tables or sc.load_tables()
+    _, tag, count, seq0, t0 = _BUNDLE_HDR.unpack_from(buf, 0)
+    if tag != T.tag:
+        raise ValueError(f"'R' bundle coded with unknown tables (tag {tag}, have {T.tag})")
+    if count == 0:
+        raise ValueError("empty bundle")
+    get, ctx = sc.get_int, sc.blend_ctx
+    KP, KB, KT = sc.K_POSE, sc.K_BLEND, sc.K_TIME
+    dec = sc.StaticDecoder(buf[BUNDLE_HEADER_SIZE:])
+    packets: list[bytes] = []
+    prev = prev2 = None
+    pred_hdr = (0, 0)
+    t_ms, prev_dt = t0, None
+    try:
+        for k in range(count):
+            if k > 0:
+                if prev_dt is None:
+                    dt = get(dec, T.dt[0], KT)
+                else:
+                    dt = prev_dt + get(dec, T.dt[1], KT)
+                if not -0x80000000 <= dt <= 0x7FFFFFFF:
+                    raise ValueError("dt out of range in 'R' bundle")
+                t_ms = (t_ms + dt) & _MASK32
+                prev_dt = dt
+            if dec.bit(T.hdr, 0 if k == 0 else 1):
+                fbyte, n_res = dec.raw(8), dec.raw(8)
+            else:
+                fbyte, n_res = pred_hdr
+            pred_hdr = (fbyte & _HDR_KEEP, n_res)
+            head = _PKT_HDR.pack(PACKET_MAGIC, _PKT_VERSION, (seq0 + k) & 0xFFFF, t_ms, fbyte, n_res)
+            if fbyte & FLAG_NO_FACE:
+                packets.append(head)
+                prev = prev2 = None
+                continue
+            bits = _bits_of(fbyte)
+            if prev is None or prev[0] != bits:
+                pose = [get(dec, T.ip[c], KP) for c in range(N_POSE)]
+                blend = [get(dec, T.ib[c], KB) for c in range(N_BLEND)]
+                prev2 = None
+            else:
+                pp, pb = prev[1], prev[2]
+                if prev2 is not None:
+                    p2 = prev2[1]
+                    pose = [2 * pp[c] - p2[c] + get(dec, T.dp2[c], KP) for c in range(N_POSE)]
+                else:
+                    pose = [pp[c] + get(dec, T.dp1[c], KP) for c in range(N_POSE)]
+                db = T.db
+                blend = [pb[c] + get(dec, db[c][ctx(pb[c])], KB) for c in range(N_BLEND)]
+                prev2 = prev
+            if any(not -32768 <= v <= 32767 for v in pose):
+                raise ValueError("pose out of range in 'R' bundle")
+            top = (1 << bits) - 1
+            if any(not 0 <= v <= top for v in blend):
+                raise ValueError("blend out of range in 'R' bundle")
+            res = bytes(dec.raw(8) for _ in range(2 * n_res))
+            packets.append(head + np.asarray(pose, "<i2").tobytes()
+                           + _pack_bits(np.asarray(blend, np.uint16), bits) + res)
+            prev = (bits, pose, blend)
+    except IndexError as exc:                      # cannot happen with valid tables
+        raise ValueError(f"corrupt 'R' bundle ({exc})") from exc
+    return packets
+
 
 def is_bundle(buf: bytes) -> bool:
-    return bytes(buf[:1]) == BUNDLE_MAGIC
+    return bytes(buf[:1]) in BUNDLE_MAGICS
 
 
 def split_message(buf: bytes) -> list[bytes]:
@@ -346,6 +533,8 @@ def split_message(buf: bytes) -> list[bytes]:
         return [bytes(buf)]
     if head == BUNDLE_MAGIC:
         return decode_bundle(buf)
+    if head == RBUNDLE_MAGIC:
+        return decode_bundle_r(buf)
     raise ValueError("not a motion packet or bundle")
 
 
@@ -360,14 +549,21 @@ class Bundler:
         of capture time (a slow source, e.g. a 10 fps camera);
       * the packet says the face is gone (nothing else is coming soon);
       * `poll` finds the oldest waiting packet older than `max_span_ms`.
-    With n = 1 every packet is sent as it is, unwrapped, which is the format
-    receivers without bundle support understand.
+    Format 'Q' (the default here): with n = 1 every packet is sent as it is,
+    unwrapped, which is the format receivers without bundle support
+    understand. Format 'R': every message is an 'R' bundle (also a lone
+    packet, which 'R' halves), unless 'Q' would send fewer bytes (then it
+    sends that); `delta` does not apply.
     """
 
-    def __init__(self, n: int = 1, *, delta: bool = True, max_span_ms: int = 200) -> None:
+    def __init__(self, n: int = 1, *, delta: bool = True, max_span_ms: int = 200,
+                 fmt: str = "Q") -> None:
         if not 1 <= n <= MAX_BUNDLE:
             raise ValueError(f"bundle size must be 1..{MAX_BUNDLE}")
+        if fmt not in FORMATS:
+            raise ValueError(f"bundle format must be one of {FORMATS}")
         self.n = n
+        self.fmt = fmt
         self.delta = delta
         self.max_span_ms = max_span_ms
         self._pending: list[bytes] = []
@@ -381,9 +577,7 @@ class Bundler:
         if not self._pending:
             return None
         pkts, self._pending = self._pending, []
-        if len(pkts) == 1:
-            return pkts[0]                  # a lone packet needs no wrapper
-        return encode_bundle(pkts, delta=self.delta)
+        return pack_packets(pkts, self.fmt, delta=self.delta)
 
     def add(self, packet: bytes) -> list[bytes]:
         """Queue one packet; returns the messages to send now (0, 1 or 2)."""
@@ -416,18 +610,40 @@ def _diff32(a: int, b: int) -> int:
     return d - 0x100000000 if d >= 0x80000000 else d
 
 
-def bundle_sizes(packets: Iterable[bytes], n: int, *, delta: bool = True) -> list[int]:
-    """Message sizes for a packet stream cut into bundles of n (n = 1: the
-    packets themselves). For rate tables; assumes consecutive seqs."""
+def pack_packets(pkts: Sequence[bytes], fmt: str = "Q", *, delta: bool = True,
+                 tables: Optional[sc.MotionTables] = None) -> bytes:
+    """Consecutive packets -> the one message the Bundler sends for them.
+    Format 'R' falls back to what 'Q' sends whenever that is not larger
+    (codes far from what the tables were fitted on, a lone no-face packet),
+    so 'R' never costs more than 'Q'."""
+    if fmt == "R":
+        msg = encode_bundle_r(pkts, tables)
+        alt = pack_packets(pkts, "Q")
+        return alt if len(alt) <= len(msg) else msg
+    if len(pkts) == 1:
+        return bytes(pkts[0])               # a lone packet needs no wrapper
+    return encode_bundle(pkts, delta=delta)
+
+
+def to_legacy(message: bytes) -> bytes:
+    """An 'R' message re-coded as 'Q' (delta), for peers that predate 'R'.
+    Other messages come back unchanged."""
+    if bytes(message[:1]) != RBUNDLE_MAGIC:
+        return message
+    return pack_packets(decode_bundle_r(message), "Q")
+
+
+def bundle_sizes(packets: Iterable[bytes], n: int, *, delta: bool = True, fmt: str = "Q") -> list[int]:
+    """Message sizes for a packet stream cut into bundles of n (format 'Q',
+    n = 1: the packets themselves). For rate tables; assumes consecutive seqs."""
     pkts = list(packets)
-    if n == 1:
-        return [len(p) for p in pkts]
-    return [len(encode_bundle(pkts[i:i + n], delta=delta)) if len(pkts[i:i + n]) > 1
-            else len(pkts[i]) for i in range(0, len(pkts), n)]
+    return [len(pack_packets(pkts[i:i + n], fmt, delta=delta)) for i in range(0, len(pkts), n)]
 
 
 __all__ = [
-    "BUNDLE_MAGIC", "BUNDLE_VERSION", "BUNDLE_HEADER_SIZE", "MODE_PLAIN", "MODE_DELTA", "MAX_BUNDLE",
-    "encode_bundle", "decode_bundle", "split_message", "is_bundle", "Bundler", "bundle_sizes",
+    "BUNDLE_MAGIC", "RBUNDLE_MAGIC", "BUNDLE_MAGICS", "FORMATS", "BUNDLE_VERSION", "BUNDLE_HEADER_SIZE",
+    "MODE_PLAIN", "MODE_DELTA", "MAX_BUNDLE",
+    "encode_bundle", "decode_bundle", "encode_bundle_r", "decode_bundle_r", "count_bundle_r",
+    "pack_packets", "to_legacy", "split_message", "is_bundle", "Bundler", "bundle_sizes",
     "datachannel_dtls_bytes", "datachannel_wire_bytes", "SACK_DTLS_BYTES", "SACK_WIRE_BYTES",
 ]

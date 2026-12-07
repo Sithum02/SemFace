@@ -72,6 +72,18 @@ def test_on_message_takes_packets_and_bundles():
     assert rc.lost == 1
 
 
+def test_on_message_takes_r_bundles():
+    rc = receiver()
+    pk = packets(7)
+    got = rc.on_message(B.encode_bundle_r(pk[:3]))
+    assert [c.t_ms for c in got] == [1000, 1040, 1080]
+    assert len(rc.on_message(B.encode_bundle(pk[3:5]))) == 2   # 'Q' still accepted
+    assert len(rc.on_message(pk[5])) == 1                      # and plain 'S'
+    bad = B.encode_bundle_r(pk[6:])
+    assert rc.on_message(bad[:1] + bytes([bad[1] ^ 1]) + bad[2:]) == []   # unknown tables
+    assert rc.received == 6 and rc.messages == 3 and rc.lost == 0
+
+
 def test_bundled_codes_play_out_at_capture_cadence():
     """A 3-code bundle arriving at once must not collapse to its last code."""
     rc = receiver()
@@ -88,6 +100,63 @@ def test_bundled_codes_play_out_at_capture_cadence():
     assert drawn == [1000, 1040, 1080]
     assert pl.delay_ms == 80
     assert rc.dropped == 0
+
+
+def _simulate_bundled_call(render_ms: float, old_aim: bool = False, bundles: int = 20):
+    """The client's render loop on a fake clock: 3-code bundles at 25 fps
+    (one every 120 ms), each render taking render_ms, the loop polling every
+    3 ms. old_aim=True is the aim before the fix (playout playhead + render
+    time, 10 ms slack). Returns the receiver and each drawn code's latency."""
+    from semface.app.media import render_aim
+    rc = receiver()
+    clock = [5000.0]
+    rc.playout._now = lambda: clock[0]
+    msgs = [(5000.0 + 120 * k, B.encode_bundle(packets(3, t0=1000 + 120 * k)))
+            for k in range(bundles)]
+    latency = []
+    while msgs or clock[0] < 5000.0 + 120 * bundles:
+        while msgs and msgs[0][0] <= clock[0]:
+            rc.on_message(msgs.pop(0)[1])
+        video = rc.playout.playhead_t_ms()
+        if old_aim:
+            aim, slack = (None if video is None else video + render_ms), 10.0
+        else:
+            aim, slack = render_aim(None, video, render_ms, rc.playout.frame_ms)
+        if rc.frame_for(aim, slack, only_if_changed=True) is not None:
+            clock[0] += render_ms
+            latency.append(clock[0] - 4000.0 - rc.last_code.t_ms)
+        else:
+            clock[0] += 3.0
+    return rc, latency
+
+
+def test_bundled_live_loop_draws_every_code_when_the_gpu_keeps_up():
+    """Measured live: the old aim never drew 1 of every 3 bundled codes."""
+    old, _ = _simulate_bundled_call(33.0, old_aim=True)
+    assert old.jitter.superseded >= 15
+    new, latency = _simulate_bundled_call(33.0)
+    assert new.playout.frame_ms == 40
+    assert new.jitter.superseded == 0 and len(new.renderer.codes) == 60
+    assert max(latency) <= 80 + 33 + 3            # bundle hold + render + poll
+
+
+def test_slow_gpu_looks_ahead_to_the_newest_code():
+    """A GPU slower than the frame rate must skip codes: aiming ahead by the
+    overrun keeps it busy and shows newer ones than aiming at the playhead."""
+    from semface.app.media import render_aim
+    old, _ = _simulate_bundled_call(103.0, old_aim=True)
+    new, latency = _simulate_bundled_call(103.0)
+    assert len(new.renderer.codes) > len(old.renderer.codes)
+    assert np.median(latency) < 80 + 103 + 20
+    assert render_aim(None, 2000.0, 103.0, 40.0) == (2063.0, 0.0)
+
+
+def test_render_aim_leads_only_for_audio():
+    from semface.app.media import render_aim
+    assert render_aim(1000.0, 2000.0, 33.0, 40.0) == (1033.0, 10.0)
+    assert render_aim(None, 2000.0, 33.0, 40.0) == (2000.0, 0.0)
+    assert render_aim(None, 2000.0, 33.0, None) == (2000.0, 0.0)
+    assert render_aim(None, None, 33.0, 40.0) == (None, 0.0)
 
 
 def test_slow_renderer_skips_to_the_newest_due_code():
@@ -192,6 +261,34 @@ def test_a_corrupt_tracked_item_falls_back_to_images():
     jpegs, tracked = C.split_reference_set([jpeg, C.TRACKED_MAGIC + b"\x01garbage"])
     assert jpegs == [jpeg] and tracked is None
 
+
+
+def _face_like(n: int = 64) -> np.ndarray:
+    y, x = np.mgrid[0:n, 0:n] / n
+    img = np.stack([200 * x, 150 * y, 120 + 60 * np.sin(6 * x * y)], -1)
+    return np.clip(img, 0, 255).astype(np.uint8)
+
+
+def test_reference_formats_decode_through_one_function():
+    import io
+
+    from PIL import Image, features
+    rgb = _face_like()
+    jpeg = C.encode_reference_image(rgb)                       # default: JPEG q90, as before
+    assert jpeg[:2] == bytes([0xFF, 0xD8]) and jpeg == C.encode_reference_jpeg(rgb)
+    out = io.BytesIO()
+    Image.fromarray(rgb).save(out, "PNG")                       # anything PIL opens
+    assert np.array_equal(C.decode_reference_jpeg(out.getvalue()), rgb)
+    if features.check("avif"):
+        avif = C.encode_reference_image(rgb, fmt="avif")
+        back = C.decode_reference_image(avif)
+        assert back.shape == rgb.shape and np.abs(back.astype(int) - rgb).mean() < 6
+        big = C.encode_reference_image(np.zeros((900, 700, 3), np.uint8), max_dim=640, fmt="avif")
+        assert C.decode_reference_jpeg(big).shape == (640, 498, 3)
+    with pytest.raises(ValueError):
+        C.decode_reference_jpeg(b"not an image")
+    with pytest.raises(ValueError):
+        C.encode_reference_image(rgb, fmt="gif")
 
 # ── WebRTC plumbing (aiortc) ─────────────────────────────────────────────────
 

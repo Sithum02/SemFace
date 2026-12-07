@@ -470,14 +470,19 @@ class VideoPlayout:
         self._offsets: deque = deque()                    # (arrival ms, offset - base)
         self._spans: deque = deque()                      # (arrival ms, bundle span)
         self._span = 0.0
+        self._periods: deque = deque()                    # (arrival ms, ms per code)
+        self._period: Optional[float] = None
+        self._last_t: Optional[int] = None
         self._lock = threading.Lock()
 
     @staticmethod
     def _now() -> float:
         return time.perf_counter() * 1000.0
 
-    def note(self, t_first: int, t_last: int, now_ms: Optional[float] = None) -> None:
-        """A message carrying codes stamped t_first..t_last has just arrived."""
+    def note(self, t_first: int, t_last: int, now_ms: Optional[float] = None,
+             count: int = 1) -> None:
+        """A message carrying `count` codes stamped t_first..t_last has just
+        arrived."""
         now = self._now() if now_ms is None else now_ms
         raw = (int(now) - int(t_last)) & _MASK
         span = max(0, diff_t_ms(t_last, t_first))
@@ -493,6 +498,16 @@ class VideoPlayout:
             while self._spans[0][0] < now - self.window_ms:
                 self._spans.popleft()
             self._span = float(np.median([s for _, s in self._spans]))
+            # The sender's frame period: capture time advanced per code since
+            # the previous message (the median shrugs off a lost message).
+            if self._last_t is not None:
+                step = diff_t_ms(t_last, self._last_t)
+                if 0 < step < 1000:
+                    self._periods.append((now, step / max(1, count)))
+                    while self._periods[0][0] < now - self.window_ms:
+                        self._periods.popleft()
+                    self._period = float(np.median([p for _, p in self._periods]))
+            self._last_t = t_last
 
     def playhead_t_ms(self, now_ms: Optional[float] = None) -> Optional[float]:
         """The sender-clock instant whose code is due now, or None before any
@@ -510,6 +525,39 @@ class VideoPlayout:
         """How long codes are held back for bundles (the median recent span)."""
         with self._lock:
             return self._span
+
+    @property
+    def frame_ms(self) -> Optional[float]:
+        """The sender's capture period per code (None until two messages)."""
+        with self._lock:
+            return self._period
+
+
+def render_aim(audio_playhead: Optional[float], video_playhead: Optional[float],
+               render_ms: float, frame_ms: Optional[float] = None,
+               audio_slack_ms: float = 10.0) -> tuple[Optional[float], float]:
+    """The sender-clock instant to draw now, and how early a code may be taken.
+
+    With audio, aim where its playhead will be once this render finishes, so
+    the face lands in sync with the sound.
+
+    Without audio, aim at the playout playhead, with no slack. The codes of a
+    bundle are due one frame period apart, and looking a whole render time
+    ahead (33 ms student, 100 ms teacher) plus a slack made the bundle's
+    second code due the moment it landed, superseding the first. Measured
+    with 3-code bundles at 25 fps: 1 of 3 codes never drawn with the student
+    (16.7 fps on screen instead of 25), 2 of 3 with the teacher.
+
+    Only the part of a render that exceeds a frame period is looked ahead: a
+    GPU that cannot draw every code has to skip some anyway, and aiming ahead
+    then shows a newer one (less latency) and keeps the GPU busy.
+    """
+    if audio_playhead is not None:
+        return audio_playhead + render_ms, audio_slack_ms
+    if video_playhead is None:
+        return None, 0.0
+    lead = max(0.0, render_ms - frame_ms) if frame_ms else 0.0
+    return video_playhead + lead, 0.0
 
 
 def _push_window_min(q: deque, now: float, value: float, window: float) -> None:

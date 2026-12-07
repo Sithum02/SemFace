@@ -81,6 +81,7 @@ class GAGAvatarRenderer:
         self._mapping = None
         self.student = None                    # FastRefiner when cfg.refiner_ckpt is set
         self._graph = None                     # (CUDAGraph, static input, static output)
+        self.fp16_fallbacks = 0                # teacher frames redone in fp32 (fp16 overflow)
         self.p3d_mode = "?"
 
     # ── loading (lazy) ───────────────────────────────────────────────────────
@@ -325,9 +326,20 @@ class GAGAvatarRenderer:
                 return self.student(raw.half())
             if self.cfg.channels_last:
                 raw = raw.contiguous(memory_format=torch.channels_last)
-            amp = torch.autocast("cuda", dtype=torch.float16) if self.cfg.fp16 else nullcontext()
-            with amp:
+            if not self.cfg.fp16:
                 return self.model.upsampler(raw)
+            with torch.autocast("cuda", dtype=torch.float16):
+                out = self.model.upsampler(raw)
+            # The StyleUNet overflows fp16 on ~2-3 % of strong expressions (NaN/inf
+            # frames; found while distilling, 7 Dec). Redo only those samples in fp32.
+            ok = torch.isfinite(out).flatten(1).all(1)
+            if bool(ok.all()):
+                return out
+            bad = (~ok).nonzero().flatten()
+            out = out.float()
+            out[bad] = self.model.upsampler(raw[bad])
+            self.fp16_fallbacks += int(bad.numel())
+            return out
 
     def _refine_graph(self, raw):
         """The student replayed as a CUDA graph on a static input buffer.

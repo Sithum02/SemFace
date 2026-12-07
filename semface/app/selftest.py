@@ -50,6 +50,20 @@ def stage_protocol():
     check("blendshape error small", float(np.abs(back.blend - code.blend).max()) < 0.01,
           f"max {np.abs(back.blend - code.blend).max():.4f}")
     check("t_ms wrap-around difference", P.diff_t_ms(5, 0xFFFFFFFB) == 10)
+    from semface.code import bundle as Bn
+    pkts = [C.encode_packet(SemanticCode(1000 + 40 * i, code.pose + 0.1 * i, code.blend), 7 + i)
+            for i in range(3)]
+    msg = Bn.encode_bundle(pkts)
+    receiver = C.ReceiverCodec(C.make_renderer("stub"))
+    got = receiver.on_message(msg)
+    check("bundle of 3 codes round-trips", Bn.split_message(msg) == pkts and len(got) == 3,
+          f"{len(msg)} B for 3 codes vs {sum(map(len, pkts))} B as packets")
+    rmsg = Bn.encode_bundle_r(pkts)
+    check("'R' bundle (static arithmetic coding) round-trips",
+          Bn.split_message(rmsg) == pkts and Bn.to_legacy(rmsg) == msg,
+          f"{len(rmsg)} B for 3 codes vs {len(msg)} B as 'Q'")
+    check("receiver still takes single packets",
+          len(receiver.on_message(C.encode_packet(code, 10))) == 1)
 
 
 class _Stamped:

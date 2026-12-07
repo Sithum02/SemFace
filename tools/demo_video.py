@@ -21,7 +21,8 @@ Panels:
   the better one is shown, upscaled (tools/vvc_anchor.py);
 * SemFace: rebuilt at the receiver from one reference image (sent once) and
   the per-frame motion code.
-SemFace's total = reference JPEG + 52-byte neutral calibration + motion code
+SemFace's total = reference image (JPEG q90, or AVIF q80 with --ref-format avif)
++ 52-byte neutral calibration + motion code
 after lossless arithmetic coding (payload only, like codec bitstreams).
 --vvc-match steady instead matches the long-call rates: VVC without its
 I-frame against SemFace's motion code alone.
@@ -59,6 +60,11 @@ from semface.code.semantic_code import SemanticCode  # noqa: E402
 
 PANEL = 512
 HEADER = 64
+
+
+# Reference formats for the accounting, with their default quality (the app's
+# semface.app.codec.REFERENCE_FORMATS; tools/ref_codecs.py measured them).
+REF_QUALITY = {"jpeg": 90, "avif": 80}
 
 
 # ── enrolment: reference frame and neutral calibration ──────────────────────
@@ -288,7 +294,7 @@ def default_map() -> Path | None:
 def render_all(args: argparse.Namespace, received: list[SemanticCode], ref: np.ndarray, npy: str) -> dict:
     """Build the avatar from `ref`, render every code into the .npy memmap at
     `npy` and re-track each render (fidelity, identity landmarks). Returns the
-    timings, the reference's JPEG size and the re-tracked values.
+    timings, the reference's coded size (--ref-format) and the re-tracked values.
 
     The demo runs this in a child process when VVC follows, so the CUDA context
     (and the shared GPU's memory) is gone before the minutes of CPU-only VVC
@@ -310,7 +316,10 @@ def render_all(args: argparse.Namespace, received: list[SemanticCode], ref: np.n
     avatar = renderer.build([ref])
     build_s = time.perf_counter() - t0
     buf = io.BytesIO()
-    Image.fromarray(avatar.reference).save(buf, format="JPEG", quality=90)
+    ref_fmt = getattr(args, "ref_format", "jpeg")
+    ref_q = getattr(args, "ref_quality", None) or REF_QUALITY[ref_fmt]
+    Image.fromarray(avatar.reference).save(buf, format=ref_fmt.upper(), quality=ref_q,
+                                           **({"speed": 6} if ref_fmt == "avif" else {}))
     gpu = "CPU"
     if args.renderer != "stub":
         try:
@@ -320,7 +329,7 @@ def render_all(args: argparse.Namespace, received: list[SemanticCode], ref: np.n
         except ImportError:
             pass
     print(f"avatar built in {build_s:.1f} s; reference {avatar.reference.shape[1]}x{avatar.reference.shape[0]}"
-          f" JPEG q90 = {buf.tell() / 1024:.1f} KB, sent once; map: {getattr(renderer, 'mapping_source', '-')}",
+          f" {ref_fmt.upper()} q{ref_q} = {buf.tell() / 1024:.1f} KB, sent once; map: {getattr(renderer, 'mapping_source', '-')}",
           flush=True)
 
     n = len(received)
@@ -460,6 +469,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--codes", help="use these codes (.npz from extract_code.py) instead of tracking a clip")
     ap.add_argument("--ref", help="reference image (default: a neutral frame picked from the clip)")
     ap.add_argument("--ref-frame", type=int, default=None, help="use this frame of the clip as the reference")
+    ap.add_argument("--ref-format", choices=sorted(REF_QUALITY), default="jpeg",
+                    help="format the reference is counted in (avif: ~45 %% smaller at JPEG q90's SSIM)")
+    ap.add_argument("--ref-quality", type=int, default=None, help="default: JPEG 90, AVIF 80")
     ap.add_argument("--renderer", default="gagavatar", choices=["gagavatar", "stub"])
     ap.add_argument("--fp32", action="store_true", help="refiner in fp32 (default fp16)")
     ap.add_argument("--map", default=None, help="ARKit->FLAME map (default: our fitted map, else PeizhiYan's)")
@@ -673,7 +685,7 @@ def main(argv: list[str] | None = None) -> int:
         "frames": n, "rendered_frames": n_show, "fps": arr.fps, "renderer": args.renderer, "fp16": not args.fp32,
         "gpu": gpu, "arkit_map": r["mapping_source"],
         "kbps_arithmetic": kbps, "kbps_raw_packets": raw_kbps, "kbps_entropy_estimate": rep["entropy_kbps"],
-        "reference_jpeg_kb": round(ref_kb, 1), "build_s": round(r["build_s"], 2),
+        "reference_jpeg_kb": round(ref_kb, 1), "reference_format": args.ref_format, "build_s": round(r["build_s"], 2),
         "neutral_calibration": None if args.no_calib else [round(float(v), 3) for v in calib.neutral],
         "render_ms_mean": round(float(t.mean()), 2), "render_fps": round(1000 / float(t.mean()), 2),
         "no_face_frames": int((~arr.face).sum()), "out": str(out), "sheet": str(sheet_path),
