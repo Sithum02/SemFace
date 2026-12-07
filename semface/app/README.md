@@ -105,7 +105,16 @@ pip install aiortc==1.15.0 aioice==0.15.1 aiohttp==3.14.3 cryptography==51.0.1 p
 
 MediaPipe needs only that package and `weights/mediapipe/face_landmarker.task` (3.7 MB). PyOgg ships `opus.dll`.
 
-**If the call stays at "connecting…":**
+**If the direct link fails, the call goes through the host (`--transport`, 7 Dec).**
+- The first real two-laptop call (RTX 2050 + the friend's RTX 4060) failed: signaling worked and each side saw the other join, but the WebRTC link went to "failed". The cause on the guest's network or firewall is unknown; the console logs were not kept.
+- Now, with `--transport auto` (the default), a peer whose channels are not open within 10 s, or whose connection fails, switches both sides to a relay. The same three channels go through the signaling websocket (TCP, via the host): `NeuralPeer.use_relay`.
+  - The log says `relaying the call through the signaling server`.
+  - The rest of the app does not change.
+  - Measured on one laptop with the direct link broken on purpose (`--ice-ip 10.254.254.`): the switch came at 10 s, then 24.9 fps, 0 skipped, latency 120 ms, the same as direct.
+- `--transport relay` skips the direct link (no 10 s wait). `--transport direct` never falls back.
+- Both laptops need this `peer.py`. A peer with older code ignores the relay and stays unconnected.
+
+**If the call stays at "connecting…" (with `--transport direct`):**
 - Check the firewall rules first, then the `--ice-ip` prefix.
 - Both laptops need this version of `peer.py`. With cryptography ≥ 46 (OpenSSL 3.5+) aiortc 1.15 offers DTLS 1.3, whose 1.6 KB ClientHello it truncates to 1500 bytes, so the handshake never finishes. `peer.py` pins DTLS 1.2.
 

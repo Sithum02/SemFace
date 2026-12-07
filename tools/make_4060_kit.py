@@ -222,9 +222,10 @@ Write-Host "Look at the screen with a relaxed face for the first second (neutral
 README_CALL = """# Optional: a two-laptop SemFace call
 
 The host laptop (yours) shows the guest as the s42 face, driven by the guest's webcam.
-The guest laptop (this one) shows your own face, rebuilt from about 3 kbps of motion code.
+The guest laptop (this one) shows your own face, rebuilt from about 6 kbps of motion code.
 Both laptops must be on the same Wi-Fi or phone hotspot. Video only by default; add `-Audio` on BOTH for audio (use headphones).
 Keep both laptops **plugged in**: on battery, Wi-Fi power saving delays packets by 100-200 ms now and then, and the face skips frames.
+If the direct link between the laptops fails (a firewall or antivirus), the call switches by itself after about 10 s to going through the host laptop; the window says so in its log. Nothing to do.
 
 **Guest laptop (this kit), once:**
 1. `powershell -ExecutionPolicy Bypass -File .\\setup_call.ps1` (about 400 MB of packages).

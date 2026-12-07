@@ -58,7 +58,8 @@ from .media import (AVSync, CameraReader, ClockSync, LatestSlot, MicReader, Rate
                     SpeakerMixer, VideoFileReader, capture_clock_ms, grab_video_frames,
                     list_devices, probe_input_rate, render_aim)
 from .opus_codec import SAMPLE_RATE
-from .peer import DEFAULT_STUN, NeuralPeer, build_ice_servers, restrict_host_candidates
+from .peer import (DEFAULT_STUN, RELAY_AFTER_S, NeuralPeer, build_ice_servers,
+                   restrict_host_candidates)
 from .signaling import DEFAULT_PORT, SignalingClient
 
 log = logging.getLogger("client")
@@ -791,11 +792,15 @@ class ConferenceApp:
     async def _add_peer(self, peer_id: str, name: str, is_offerer: bool):
         if peer_id in self.peers:
             return self.peers[peer_id]
+        transport = getattr(self.args, "transport", "auto")
         peer = NeuralPeer(peer_id, name, is_offerer, self.signaling.signal,
-                          ice_servers=self.ice_servers)
+                          ice_servers=self.ice_servers,
+                          relay_after_s=None if transport == "direct" else RELAY_AFTER_S)
         self.peers[peer_id] = peer
         self._attach_handlers(peer)
-        if is_offerer:
+        if transport == "relay":
+            await peer.use_relay()
+        elif is_offerer:
             await peer.start_offer()
         return peer
 
@@ -1131,6 +1136,11 @@ def parse_args(argv=None):
                    help="Offer only these local addresses (or prefixes, e.g. 192.168.8.) to "
                         "the other side; 127.0.0.1 for two clients on one machine. Helps when "
                         "VPN/Tailscale/VM adapters lead ICE astray")
+    p.add_argument("--transport", choices=("auto", "direct", "relay"), default="auto",
+                   help="auto: a direct WebRTC link, and if it fails or is not up within "
+                        "10 s, the call is carried through the signaling server (TCP, via "
+                        "the host) instead; direct: never fall back; relay: skip the direct "
+                        "link (networks that drop UDP between the laptops)")
 
     g = p.add_argument_group("video")
     g.add_argument("--renderer", choices=RENDERERS, default="stub",

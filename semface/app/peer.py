@@ -13,12 +13,18 @@ the layout without DCEP round-trips:
                                        several ('Q' or 'R', semface/code/bundle.py),
                                        drop on loss
 
+If the direct link cannot be made (a firewall or antivirus that drops UDP between
+the laptops, client isolation, a DTLS stall), the same three channels are carried
+through the signaling server's websocket instead (TCP, via the host): see
+NeuralPeer.use_relay. Both sides switch together.
+
 Audio is not carried here: it goes through the relay server as Opus
 (see audio_relay.py). The motion channel is deliberately lossy: retransmitting a
 50 ms-old pose costs more than skipping it.
 """
 
 import asyncio
+import base64
 import json
 import logging
 from dataclasses import dataclass, field
@@ -158,12 +164,36 @@ class LinkStats:
         return self.motion.pps()
 
 
+# No open channels this long after the peer appeared: give up on the direct
+# link and carry the call through the signaling server. ICE on a LAN normally
+# connects in well under a second.
+RELAY_AFTER_S = 10.0
+RELAY_BACKPRESSURE_BYTES = 256 * 1024
+
+
+class _RelayChannel:
+    """Stands in for one RTCDataChannel once a peer is relayed: messages go
+    through the signaling websocket (TCP, ordered) instead of SCTP."""
+
+    def __init__(self, peer: "NeuralPeer", ch: int, label: str):
+        self._peer, self._ch, self.label = peer, ch, label
+        self.readyState = "open"
+
+    @property
+    def bufferedAmount(self) -> int:
+        return self._peer._relay_buffered
+
+    def send(self, data) -> None:
+        self._peer._relay_enqueue(self._ch, data)
+
+
 class NeuralPeer:
     """Wraps an RTCPeerConnection plus its three channels for a single remote peer."""
 
     def __init__(self, peer_id: str, name: str, is_offerer: bool,
                  send_signal: Callable[[str, dict], Awaitable[None]],
-                 ice_servers: Optional[list[str]] = None):
+                 ice_servers: Optional[list[str]] = None,
+                 relay_after_s: Optional[float] = RELAY_AFTER_S):
         self.peer_id = peer_id
         self.name = name
         self.is_offerer = is_offerer
@@ -172,6 +202,21 @@ class NeuralPeer:
         self.stats_tx = LinkStats()
         self.connected = asyncio.Event()
         self.closed = False
+        # Fallback through the signaling server (use_relay).
+        self.relayed = False
+        self._relay_q: Optional[asyncio.Queue] = None
+        self._relay_task: Optional[asyncio.Task] = None
+        self._relay_buffered = 0
+        self._watchdog = None
+        self.allow_relay = bool(relay_after_s)      # False: direct link only (--transport direct)
+        self._relay_after_s = relay_after_s or 0.0
+        if self.allow_relay:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None                         # built outside the event loop (tests)
+            if loop is not None:
+                self._watchdog = loop.call_later(relay_after_s, self._on_watchdog)
 
         self.pc = RTCPeerConnection(
             configuration=RTCConfiguration(iceServers=build_ice_servers(ice_servers)))
@@ -196,8 +241,13 @@ class NeuralPeer:
 
         @self.pc.on("connectionstatechange")
         async def _on_state():
+            if self.relayed:
+                return                      # the closed direct link no longer matters
             state = self.pc.connectionState
             log.info("[%s] connection %s", self.name, state)
+            if state == "failed" and self.allow_relay and not self.closed:
+                await self.use_relay()
+                return
             self.on_state(self.peer_id, state)
             if state == "connected":
                 self.connected.set()
@@ -217,34 +267,35 @@ class NeuralPeer:
         for channel in self.channels:
             channel.on("open", self._maybe_open)
 
-        @self.ctrl.on("message")
-        def _ctrl(message):
-            if isinstance(message, str):
-                try:
-                    self.on_ctrl(self.peer_id, json.loads(message))
-                except json.JSONDecodeError:
-                    log.warning("[%s] bad ctrl message", self.name)
+        self.ctrl.on("message", self._on_ctrl_message)
+        self.blob.on("message", self._on_blob_message)
+        self.motion.on("message", self._on_motion_message)
 
-        @self.blob.on("message")
-        def _blob(message):
-            if not isinstance(message, bytes):
-                return
+    def _on_ctrl_message(self, message):
+        if isinstance(message, str):
             try:
-                images = self._reassembler.feed(message)
-            except ValueError as exc:
-                log.debug("[%s] bad reference chunk: %s", self.name, exc)
-                return
-            if images is not None:
-                self.on_reference(self.peer_id, images)
+                self.on_ctrl(self.peer_id, json.loads(message))
+            except json.JSONDecodeError:
+                log.warning("[%s] bad ctrl message", self.name)
 
-        @self.motion.on("message")
-        def _motion(message):
-            # Decoding happens in the app's ReceiverCodec; here we only check
-            # that it is a SemanticCode packet or bundle and count its bytes.
-            if not isinstance(message, bytes) or message[:1] not in MOTION_MAGICS:
-                return
-            self.stats_rx.add_motion(len(message))
-            self.on_motion(self.peer_id, message)
+    def _on_blob_message(self, message):
+        if not isinstance(message, bytes):
+            return
+        try:
+            images = self._reassembler.feed(message)
+        except ValueError as exc:
+            log.debug("[%s] bad reference chunk: %s", self.name, exc)
+            return
+        if images is not None:
+            self.on_reference(self.peer_id, images)
+
+    def _on_motion_message(self, message):
+        # Decoding happens in the app's ReceiverCodec; here we only check
+        # that it is a SemanticCode packet or bundle and count its bytes.
+        if not isinstance(message, bytes) or message[:1] not in MOTION_MAGICS:
+            return
+        self.stats_rx.add_motion(len(message))
+        self.on_motion(self.peer_id, message)
 
     def _maybe_open(self):
         if self._channels_open or any(c.readyState != "open" for c in self.channels):
@@ -266,6 +317,16 @@ class NeuralPeer:
 
     async def handle_signal(self, data: dict):
         kind = data.get("kind")
+        if kind == "relay":
+            await self.use_relay(notify=False)
+            return
+        if kind == "data":
+            if not self.relayed:
+                await self.use_relay(notify=False)
+            self._relay_receive(data)
+            return
+        if self.relayed:
+            return                          # late SDP/ICE for the abandoned direct link
         if kind == "sdp":
             desc = RTCSessionDescription(sdp=data["sdp"], type=data["type"])
             await self.pc.setRemoteDescription(desc)
@@ -282,6 +343,89 @@ class NeuralPeer:
             candidate.sdpMid = data.get("sdpMid")
             candidate.sdpMLineIndex = data.get("sdpMLineIndex")
             await self.pc.addIceCandidate(candidate)
+
+    # ── fallback: the call through the signaling server ─────────────────────
+
+    def _on_watchdog(self):
+        self._watchdog = None
+        if self.closed or self.relayed or self._channels_open:
+            return
+        log.warning("[%s] no direct link after %.0f s (connection %s)", self.name,
+                    self._relay_after_s, self.pc.connectionState)
+        asyncio.ensure_future(self.use_relay())
+
+    async def use_relay(self, notify: bool = True):
+        """Carry ctrl, blob and motion through the signaling websocket from now on.
+
+        Called when the direct link fails or does not open in time, when the
+        other side says it has switched, or at once with --transport relay.
+        The direct connection is closed; both sides end up relayed, since the
+        first relayed message (or the "relay" notice) switches the other one."""
+        if self.relayed or self.closed:
+            return
+        self.relayed = True
+        if self._watchdog is not None:
+            self._watchdog.cancel()
+            self._watchdog = None
+        self._relay_q = asyncio.Queue()
+        self._relay_task = asyncio.ensure_future(self._relay_pump())
+        if notify:
+            self._relay_q.put_nowait((0, {"kind": "relay"}))
+        log.warning("[%s] direct link unavailable: relaying the call through the signaling server",
+                    self.name)
+        self.ctrl = _RelayChannel(self, CH_CTRL, "ctrl")
+        self.blob = _RelayChannel(self, CH_BLOB, "blob")
+        self.motion = _RelayChannel(self, CH_MOTION, "motion")
+        asyncio.ensure_future(self._close_direct())
+        self.connected.set()
+        self.on_state(self.peer_id, "connected")
+        if self._channels_open:             # the direct link had worked: channels stay "open"
+            return
+        self._maybe_open()
+
+    async def _close_direct(self):
+        try:
+            await self.pc.close()
+        except Exception:
+            pass
+
+    def _relay_enqueue(self, ch: int, data) -> None:
+        if self._relay_q is None:
+            return
+        if isinstance(data, str):
+            msg, size = {"kind": "data", "ch": ch, "t": data}, len(data)
+        else:
+            msg, size = {"kind": "data", "ch": ch, "b": base64.b64encode(bytes(data)).decode("ascii")}, len(data)
+        self._relay_buffered += size
+        self._relay_q.put_nowait((size, msg))
+
+    async def _relay_pump(self):
+        """One sender per peer keeps the relayed messages in order."""
+        q = self._relay_q
+        while True:
+            item = await q.get()
+            if item is None:
+                return
+            size, msg = item
+            try:
+                await self._send_signal(self.peer_id, msg)
+            except Exception as exc:
+                log.debug("[%s] relay send failed: %s", self.name, exc)
+            finally:
+                self._relay_buffered -= size
+
+    def _relay_receive(self, data: dict) -> None:
+        ch = data.get("ch")
+        try:
+            payload = data["t"] if "t" in data else base64.b64decode(data.get("b", ""))
+        except (ValueError, TypeError):
+            return
+        if ch == CH_CTRL:
+            self._on_ctrl_message(payload)
+        elif ch == CH_BLOB:
+            self._on_blob_message(payload)
+        elif ch == CH_MOTION:
+            self._on_motion_message(payload)
 
     # ── sending ──────────────────────────────────────────────────────────────
 
@@ -302,7 +446,8 @@ class NeuralPeer:
     def send_motion(self, payload: bytes) -> bool:
         if self.motion.readyState != "open":
             return False
-        if self.motion.bufferedAmount > MOTION_BACKPRESSURE_BYTES:
+        limit = RELAY_BACKPRESSURE_BYTES if self.relayed else MOTION_BACKPRESSURE_BYTES
+        if self.motion.bufferedAmount > limit:
             return False                     # congested: skip rather than queue
         self.motion.send(payload)
         self.stats_tx.add_motion(len(payload))
@@ -315,6 +460,8 @@ class NeuralPeer:
         receivers, and this app has none, so the counters are read from the
         DTLS transport under the SCTP association (a private method; checked
         against aiortc 1.15)."""
+        if self.relayed:
+            return None
         try:
             dtls = self.pc.sctp.transport
             for stats in dtls._get_stats().values():
@@ -329,6 +476,11 @@ class NeuralPeer:
         if self.closed:
             return
         self.closed = True
+        if self._watchdog is not None:
+            self._watchdog.cancel()
+            self._watchdog = None
+        if self._relay_q is not None:
+            self._relay_q.put_nowait(None)
         try:
             await self.pc.close()
         except Exception:
