@@ -213,8 +213,10 @@ $a = @("-m", "semface.app.client", "--room", $Room, "--name", $Name, "--renderer
        "--avatar", "..\refs\${Avatar}_tracked.pt", "--signaling", "ws://${Server}:8765/ws", "--stun", "--ice-ip", $prefix)
 if ($Audio) { $a += @("--relay", "ws://${Server}:8770/v1/conf", "--voice-transport", "ws", "--speaks", $Speaks, "--hear", $Hear) }
 else { $a += "--no-audio" }
-# the trained fast refiner when the kit has one (-Teacher forces GAGAvatar's own, ~4x slower)
+# the trained fast refiner when the kit has one (-Teacher forces GAGAvatar's own: sharper, ~24 fps here)
 if ((-not $Teacher) -and (Test-Path "weights\refiner\student_base.pt")) { $a += @("--refiner-ckpt", "weights\refiner\student_base.pt") }
+# measured 7 Dec on the RTX 4060: GAGAvatar's own refiner runs 24 fps in fp32 but 19.6 in fp16
+if ($Teacher) { $a += "--no-fp16" }
 Write-Host "Look at the screen with a relaxed face for the first second (neutral calibration)."
 & $py @a
 """

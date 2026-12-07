@@ -41,6 +41,18 @@ Laptop tests: **237 pass** (7 Dec, 01:30).
 ## Key numbers so far
 - **Baselines** (3 sample clips, 256², 25 fps, low delay). BD-rate vs VVC on PSNR-Y: SVT-AV1 **+10 %**, libaom **+26 %**, x265 **+45 %**, x264 **+159 %**.
   - VVC's lowest point is about **2.9 kbps**, with CSIM about 0.33 at 3.3 kbps. The others bottom out at 5–9 kbps.
+- **RTX 4060 Laptop GPU** (the friend's laptop, Ryzen 7 7840HS, driver 591.44; kit `run_4060.ps1`, 300 frames at 512²; `outputs/results/results/`). Full GAGAvatar frame (FLAME → splat → refiner):
+
+  | | ms mean / p95 | fps | VRAM | RTX 2050 |
+  |---|---|---|---|---|
+  | teacher fp32 (s7 / s42) | 41.3–42.5 / 49–52 | **23.5–24.2** | 1.09 GB | 9.0 fps |
+  | teacher fp16 (s7 / s42) | 51.1–54.0 / 70–72 | 18.5–19.6 | 1.11 GB | 10.1 fps |
+  | trained student fp16 (s42, + mp4 writing) | 17.2 / 22.2 | **58.0** | 0.83 GB | 31.5 fps |
+  | student fp16, CUDA graph (s7) | 13.9 / 18.9 | 71.7 | 0.84 GB | – |
+
+  - **The refiner alone:** teacher 28.3 ms fp32 / 31.2 ms fp16 autocast (78 ms on the RTX 2050); student "base" 3.8 ms fp32, 2.2 ms fp16 with a CUDA graph (15.4 on the 2050).
+  - On Ada, autocast fp16 is slower than fp32/TF32 for the teacher, so a 4060 running the teacher should use `--no-fp16`; `call_4060.ps1 -Teacher` does this.
+  - **For the demo:** the 4060 renders the student at 2–3× the camera rate. The full-quality teacher reaches ~24 fps, about the 25 codes/s the sender makes.
 - **Live motion format 'R'** (agent E, 7 Dec; `semface/code/static_coder.py`, `semface/code/tables/motion_r1.npz`, `tools/fit_motion_tables.py`, `tests/test_code_bundle_r.py`):
   - Arithmetic coding with frozen tables (intra / delta / predicted pose, 5 context tables per blendshape). It decodes bit-exactly to the same packets as 'Q' and is never larger.
   - Bits per code, held-out data (incl. other people's clips), whole messages: N=1 592 → **303**, N=3 323 → **185**.
@@ -132,7 +144,7 @@ Laptop tests: **237 pass** (7 Dec, 01:30).
      - check whether MediaPipe's mouthPucker is even reliable on this user (it is the jitteriest channel).
    - The seeds still come from PeizhiYan's map; that is only a sampling prior, so its licence does not carry into our map.
 2. **Neutral calibration and gaze.** Calibrating on a "look into the lens" frame keeps the downward look at the screen. Option: an "eye contact" mode that zeroes that offset.
-3. **Speed.** 10 fps on the RTX 2050; the RTX 4060 is unmeasured. The refiner is 79 % of the time. Routes: TensorRT fp16, or our own distilled lightweight refiner (stage 2).
+3. **Speed: solved for the demo.** RTX 2050: teacher 10 fps, trained student 31.5 fps (live 25 fps, camera-bound). **RTX 4060 Laptop (measured 7 Dec, kit):** teacher 24 fps in fp32 (fp16 is slower there: 19.6), student **58–72 fps**. See Key numbers.
 4. **GAGAvatar has no alpha channel** (black background) and a weak mouth interior. Both are stage-2 work.
 5. **Relay latency.** A clause is ready 3–5 s after its first word, so expect `--delay 4`. On the Turing server, Qwen3-TTS runs fp32 (no bf16; fp16 never stops generating).
 6. **Shared server account** (`pasindu`): GPUs and port 8770 may be busy, and `~/semface` is readable by teammates.
