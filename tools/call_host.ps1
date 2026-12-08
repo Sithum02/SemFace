@@ -3,7 +3,7 @@
 #   powershell -ExecutionPolicy Bypass -File tools\call_host.ps1 -Audio              # + plain audio, local relay (no translation)
 #   powershell -ExecutionPolicy Bypass -File tools\call_host.ps1 -Relay -Hear es     # + TRANSLATED audio via the GPU server
 # -Relay opens an SSH tunnel (ssh fyp-gpu) on 0.0.0.0:8770, so the guest reaches the server relay through
-# this laptop and the key never leaves it. Start the relay on the server first (setup/server.md §8, --delay 7).
+# this laptop and the key never leaves it. Start the relay on the server first (setup/server.md section 8, --delay 7).
 # Both laptops must be on the same Wi-Fi or phone hotspot. Run tools\call_firewall.ps1 -Ports once first (admin).
 # Uses the trained fast refiner (weights\refiner\student_base.pt) when present; -Teacher forces GAGAvatar's own.
 # Your personal refiner, when weights\personal\me\ holds one (made once with

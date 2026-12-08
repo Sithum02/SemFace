@@ -326,6 +326,8 @@ A student fine-tuned on your own face draws you much closer to GAGAvatar's full-
 - Then call with `--avatar weights\personal\me\avatar.pt --my-refiner weights\personal\me\refiner.pt`.
 - It is sent once with your reference set (~3 MB) and used for your face by every peer running GAGAvatar.
 - The log says "avatar ready … with their personal refiner".
+- The call scripts pick it up on their own. `tools\call_host.ps1` uses `weights\personal\me\` (`-Me NAME` for another folder). `tools\call_guest.ps1 -Avatar NAME` uses `weights\personal\NAME\` in a plain repo checkout, else the kit's `refs\NAME_tracked.pt` + `refs\NAME_refiner.pt`. `-NoPersonal` turns it off in both.
+- To give someone a ready face, copy the whole `weights\personal\NAME\` folder (`avatar.pt` + `refiner.pt` belong together: the refiner was trained on that tracked avatar). `weights\` is git-ignored, so these never reach the repo.
 
 ## Headless runs and measurements
 

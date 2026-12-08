@@ -2,13 +2,18 @@
 # It appears as a pre-tracked face (s42 by default), driven by its own webcam.
 # The host laptop runs tools\call_host.ps1, which prints this command with its IP.
 #   powershell -ExecutionPolicy Bypass -File C:\semface_kit\repo\tools\call_guest.ps1 -Server 192.168.43.20
+#   powershell -ExecutionPolicy Bypass -File tools\call_guest.ps1 -Server 192.168.43.20   (in a plain repo checkout)
 #   ... -Audio                       plain audio through the host's relay (use headphones)
 #   ... -Audio -Hear en              translated audio (the host started with -Relay)
 #   ... -Teacher                     GAGAvatar's own refiner: sharper, ~24 fps on the RTX 4060 (fp32 there)
 #   ... -Transport relay             skip the direct link (a network that drops UDP between the laptops)
 #   ... -DryRun                      print the command and stop
-#   ... -NoPersonal                  don't send refs\<Avatar>_refiner.pt (that face's personal refiner) even if present
-# Layout: the kit folder holds .venv, refs\, torch_home\ and repo\ (a git checkout: `git pull` updates it).
+#   ... -NoPersonal                  don't send that face's personal refiner even if present
+# The face (-Avatar NAME) is looked up in this order:
+#   1. repo\weights\personal\NAME\avatar.pt (+ refiner.pt)   a plain git checkout: copy the folder there,
+#      or make your own with  .\.venv\Scripts\python.exe -m train.refiner.personalize --reference <photo> --name NAME
+#   2. kit\refs\NAME_tracked.pt (+ NAME_refiner.pt)          the kit: .venv, refs\, torch_home\ and repo\ side by side
+#   -Avatar can also be a path to a tracked .pt file.
 param([Parameter(Mandatory = $true)][string]$Server, [switch]$Audio, [string]$Avatar = "s42",
       [string]$Name = "Guest", [string]$Room = "fyp", [switch]$Teacher,
       [string]$Hear = "original", [string]$Speaks = "en",
@@ -27,8 +32,21 @@ if (-not $py) {
 if (-not $py) { throw "No Python venv found in $kit\.venv or $repo\.venv: run the kit's setup_4060.ps1 and setup_call.ps1 first" }
 $torchHome = Join-Path $kit "torch_home"
 if (Test-Path $torchHome) { $env:TORCH_HOME = $torchHome }
-$avatarPt = Join-Path $kit "refs\${Avatar}_tracked.pt"
-if (-not (Test-Path $avatarPt)) { throw "No pre-tracked face at $avatarPt (the kit's refs folder)" }
+$inRepo = Join-Path $repo "weights\personal\$Avatar"
+$inKit = Join-Path $kit "refs"
+if (($Avatar -match '[\\/]|\.pt$') -and (Test-Path $Avatar -PathType Leaf)) {
+  $avatarPt = (Resolve-Path $Avatar).Path
+  $base = [IO.Path]::GetFileNameWithoutExtension($avatarPt)
+  $personal = if ($base -eq "avatar") { "refiner.pt" } else { ($base -replace '_tracked$', '') + "_refiner.pt" }
+  $personal = Join-Path (Split-Path $avatarPt -Parent) $personal
+} elseif (Test-Path "$inRepo\avatar.pt") {
+  $avatarPt = "$inRepo\avatar.pt"; $personal = "$inRepo\refiner.pt"
+} elseif (Test-Path "$inKit\${Avatar}_tracked.pt") {
+  $avatarPt = "$inKit\${Avatar}_tracked.pt"; $personal = "$inKit\${Avatar}_refiner.pt"
+} else {
+  throw "No pre-tracked face '$Avatar': looked for $inRepo\avatar.pt and $inKit\${Avatar}_tracked.pt"
+}
+Write-Host "face: $avatarPt"
 Set-Location $repo
 
 if ((-not $DryRun) -and (-not (Test-NetConnection $Server -Port 8765 -InformationLevel Quiet -WarningAction SilentlyContinue))) {
@@ -42,8 +60,11 @@ if ($Audio) { $a += @("--relay", "ws://${Server}:8770/v1/conf", "--voice-transpo
 else { $a += "--no-audio" }
 $student = Join-Path $repo "weights\refiner\student_base.pt"
 if ((-not $Teacher) -and (Test-Path $student)) { $a += @("--refiner-ckpt", $student) }
-# that face's personal refiner (train/refiner/personalize.py --avatar refs\<Avatar>_tracked.pt), sent once to the host
-$personal = Join-Path $kit "refs\${Avatar}_refiner.pt"
+elseif (-not $Teacher) {
+  Write-Warning "No fast refiner at $student (copy it from the host laptop): using GAGAvatar's own, ~24 fps"
+  $Teacher = $true
+}
+# that face's personal refiner (made by train/refiner/personalize.py), sent once to the host
 if ((-not $NoPersonal) -and (Test-Path $personal)) { $a += @("--my-refiner", $personal); Write-Host "personal refiner: $personal" }
 # measured 7 Dec on the RTX 4060: GAGAvatar's own refiner runs 24 fps in fp32 but 19.6 in fp16
 if ($Teacher) { $a += "--no-fp16" }
