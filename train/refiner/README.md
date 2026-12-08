@@ -297,13 +297,13 @@ python -W ignore -u -m train.refiner.train --refs --preset base5 \
     --gs-device cpu --perceptual lpips-alex --w-id 0.1 --run-dir outputs/refiner/v5 --out weights/refiner/student_v5.pt --onnx --resume
 ```
 
-**Queued (8 Dec, 18:20):** `train/refiner/v5_chain.sh`, tmux `sfv5`, log `~/semface_data/v5_chain.log`.
-- It waits for the base5 and v4 chains (their evaluations must run on the old code) and for the FFHQ chains.
-- FFHQ: `train/data/ffhq_chain.sh` runs shards 0–3 (4,814 faces kept of 5,188). Shards 4–11 come after, via `~/semface_data/ffhq_more.sh`.
-- It copies the staged v5 files from `~/semface_data/v5_stage` into the tree. The files it replaces are kept in `~/semface_data/v5_prev`.
-- It picks the GPU with the most free memory (≥ 8 GB).
-- It scores v3, base5, v4_id and v4_ctrl on the FFHQ val faces (231 people no student has trained on), then trains v5 and evaluates it the same way and on the v4 sets.
-- If an A/B goes the other way, stop it and rerun under a new name, because `--resume` would pick up the old run: `NAME=v5b PRESET=base INIT=outputs/refiner/v4_id/ckpt_last.pt` and/or `W_ID=0`.
+**Started 8 Dec, 20:30** (`train/refiner/v5_chain.sh`, tmux `sfv5`, server GPU0; logs `~/semface_data/v5_chain.log` and `outputs/refiner/v5.log`).
+- **No waiting for the A/Bs.** base5 already led v3 on unseen faces (29.37 vs 27.88 dB at step 103k of 200k), so v5 starts from a snapshot of base5's checkpoint (`outputs/refiner/v5_init_base5.pt`, step 103,000, EMA weights) instead of waiting ~14 h for base5 to finish. The identity loss (w_id 0.1) follows the laptop trial. If v4_id loses to v4_ctrl on the server, rerun with `NAME=v5b W_ID=0`.
+- **Own code tree, `~/semface_v5`.** The v4 A/B in `~/semface` must keep the old code and map until it ends. The tree is a copy of the code (2.8 MB) with the v5 files, linked to `~/semface`'s third_party, checkpoints, outputs and `weights/{mediapipe,refiner}`. `weights/arkit_to_flame` (map v2) is its own copy.
+- **FFHQ faces join while it trains.** It started with 4,347 FFHQ + 256 HDTF/public avatars (512 held, 16 swapped every 200 steps). `--rescan-every 1000` re-lists the tracked folders, and new files join the bank's rotation pool (`AvatarBank.add`).
+  - `train/data/ffhq_export_loop.sh` (tmux `sfexport`) exports every 30 min while the FFHQ chains run.
+  - Shards 4–11 (~9k more people) are being filtered and tracked by `~/semface_data/ffhq_more.sh`.
+- At the end it evaluates v5 and every earlier student on the FFHQ val faces (230 people nobody trained on), and v5 on the v4 sets.
 
 ## Personal refiner (8 Dec 2026): one student per face
 

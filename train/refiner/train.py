@@ -75,6 +75,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                         "--rotate-every (thousands of FFHQ photos)")
     g.add_argument("--rotate-every", type=int, default=200, help="steps between bank rotations (--bank-size)")
     g.add_argument("--rotate-n", type=int, default=8, help="avatars swapped per rotation (--bank-size)")
+    g.add_argument("--rescan-every", type=int, default=0,
+                   help="steps between re-listing the --refs-from-tracked folders; new files join the bank "
+                        "(below --bank-size) or its rotation pool (for exports still running; 0 = off)")
     g.add_argument("--pairs", default=str(PAIRS_DEFAULT), help="FLAME code pairs from tools/fit_map_synth.py")
     g.add_argument("--codes", nargs="*", default=None,
                    help="real code .npz files (globs ok), mapped to FLAME by the default map, added to the pairs")
@@ -239,11 +242,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     refs = expand_refs(args.refs, args.ref_dir, args.max_refs, args.seed,
                        [_abs(f) for f in args.refs_from_tracked] if args.refs_from_tracked else None)
     rotating = 0 < args.bank_size < len(refs)
+    rescan = bool(args.rescan_every and args.refs_from_tracked)
     print(f"building {min(len(refs), args.bank_size) if rotating else len(refs)} avatars"
-          + (f" of {len(refs)} (rotating {args.rotate_n} every {args.rotate_every} steps)" if rotating else ""))
+          + (f" of {len(refs)} (rotating {args.rotate_n} every {args.rotate_every} steps)" if rotating else "")
+          + (f"; new files in the tracked folders join every {args.rescan_every} steps" if rescan else ""))
     bank = AvatarBank(renderer, refs, tracked_dir=_abs(args.tracked_dir),
                       gs_device="cpu" if args.gs_device == "cpu" else None,
-                      capacity=args.bank_size if rotating else 0, seed=args.seed)
+                      capacity=args.bank_size if (rotating or rescan) else 0, seed=args.seed)
     holdout = None
     if args.holdout_refs or args.holdout_from_tracked:
         held = expand_refs(args.holdout_refs or [], None, 0, 0,
@@ -251,7 +256,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"building {len(held)} held-out avatars (validation only)")
         holdout = AvatarBank(renderer, held, tracked_dir=_abs(args.tracked_dir))
     renderer._tracker = None                       # the tracker is only needed for new references
-    if not args.keep_build_modules and not bank.pool:   # rotating builds avatars all along
+    if not args.keep_build_modules and not bank.pool and not rescan:   # rotating builds avatars all along
         free_build_modules(renderer)
     extra = None
     if args.codes:
@@ -370,6 +375,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             break
         rng = np.random.default_rng([args.seed, step])
         t0 = time.perf_counter()
+        if rescan and step % args.rescan_every == 0 and step > 0:
+            found = expand_refs([], None, 0, 0, [_abs(f) for f in args.refs_from_tracked])
+            n_new = bank.add(found)
+            if n_new:
+                print(f"step {step}: {n_new} new references ({len(bank)} held, {len(bank.pool)} waiting)", flush=True)
         if bank.pool and step % args.rotate_every == 0 and step > 0:
             bank.rotate(np.random.default_rng([args.seed, step, 1]), args.rotate_n)
         x, y = stream.next(args.batch, rng)

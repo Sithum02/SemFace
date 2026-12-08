@@ -47,7 +47,7 @@ SPEEDUP_NOTES = [
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--renderer", choices=RENDERERS, default="stub")
-    ap.add_argument("--ref", required=True, help="reference image (RGB face photo)")
+    ap.add_argument("--ref", default=None, help="reference image (RGB face photo); not needed with --tracked")
     ap.add_argument("--frames", type=int, default=300, help="timed frames")
     ap.add_argument("--warmup", type=int, default=20, help="untimed frames first")
     ap.add_argument("--res", type=int, default=512, help="output size (stub, lam; gagavatar is fixed at 512)")
@@ -183,7 +183,10 @@ def out_paths(args: argparse.Namespace, gpu: str) -> tuple[Path, Path, Path]:
 def run(args: argparse.Namespace) -> dict[str, Any]:
     env = cuda_info()
     vram = Vram()
-    ref = load_rgb(args.ref)
+    use_tracked = bool(args.tracked and args.renderer == "gagavatar")
+    if not use_tracked and not args.ref:
+        raise SystemExit("--ref is needed (or --tracked with --renderer gagavatar)")
+    ref = None if use_tracked else load_rgb(args.ref)
     driver = SyntheticDriver(fps=args.fps, seed=args.seed)
     renderer = make_renderer(args)
     if args.drive == "flame" and not hasattr(renderer, "render_flame"):
@@ -200,7 +203,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     # 2. build the avatar (tracking + encoder, once per participant)
     vram.reset()
     t0 = time.perf_counter()
-    if args.tracked and args.renderer == "gagavatar":
+    if use_tracked:
         tracked = _load_tracked(args.tracked)
         avatar = renderer.build_from_tracked(tracked)
     else:
@@ -245,7 +248,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "compile": args.compile,
         "refiner_ckpt": str(Path(args.refiner_ckpt).resolve()) if args.refiner_ckpt else None,
         "refiner_cuda_graph": bool(args.refiner_ckpt and args.refiner_cuda_graph),
-        "ref": str(Path(args.ref).resolve()),
+        "ref": f"tracked:{Path(args.tracked).parent.name}/{Path(args.tracked).name}" if use_tracked
+               else str(Path(args.ref).resolve()),
         "frames": args.frames,
         "warmup": args.warmup,
         "output_shape": shape,

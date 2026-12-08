@@ -236,6 +236,7 @@ class AvatarBank:
         self.skipped: list[str] = []
         self.pool: list[str] = []                 # references waiting for a rotation
         self.seen: set[str] = set()               # every reference built so far
+        self.capacity = capacity
         specs = list(specs)
         if capacity and len(specs) > capacity:
             order = np.random.default_rng(seed).permutation(len(specs))
@@ -289,6 +290,23 @@ class AvatarBank:
             self.entries[i] = entry
             done += 1
         return done
+
+    def add(self, specs: Iterable[str]) -> int:
+        """References that appeared after the bank was built (FFHQ photos still
+        being tracked and exported while training runs). Held at once while the
+        bank is below capacity (always, with no capacity), else queued for
+        rotation. References already known, failed ones included, are ignored.
+        Returns how many were new."""
+        known = self.seen | set(self.pool) | set(self.skipped)
+        new = [s for s in dict.fromkeys(specs) if s not in known]
+        for spec in new:
+            if self.capacity and len(self.entries) >= self.capacity:
+                self.pool.append(spec)
+                continue
+            entry = self._build(spec)
+            if entry is not None:
+                self.entries.append(entry)
+        return len(new)
 
     def __len__(self) -> int:
         return len(self.entries)

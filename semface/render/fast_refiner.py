@@ -85,6 +85,8 @@ PRESETS: dict[str, FastRefinerConfig] = {
     "wide": FastRefinerConfig(widths=(48, 96, 160, 192), enc_blocks=(1, 1, 2, 2)),
     # 5 levels, down to 16x16, for more context
     "base5": FastRefinerConfig(widths=(32, 64, 96, 128, 160), enc_blocks=(1, 1, 1, 2, 2), dec_blocks=(1, 1, 1, 1)),
+    # a quality tier for stronger receivers (RTX 4060 class): base5's layout, wider
+    "wide5": FastRefinerConfig(widths=(48, 96, 160, 192, 256), enc_blocks=(1, 1, 2, 2, 2), dec_blocks=(1, 1, 1, 1)),
     # plain ResNet at 256, no down-sampling (small receptive field)
     "res256": FastRefinerConfig(widths=(48,), enc_blocks=(6,), dec_blocks=()),
     # the teacher's own UNet layout (full resolution first), much thinner

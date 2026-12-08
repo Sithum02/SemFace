@@ -218,10 +218,12 @@ def real_codes(code_files: list[str], n: int, rng: np.random.Generator) -> tuple
     return B[idx], P[idx]
 
 
-def closed_loop(m: ArkitToFlame, r, tracker, avatars: list, blend: np.ndarray, pose: np.ndarray) -> dict:
+def closed_loop(m: ArkitToFlame, r, tracker, avatars: list, blend: np.ndarray, pose: np.ndarray,
+                arrays: dict | None = None) -> dict:
     """Per input channel: slope and correlation of what MediaPipe reads back
     from the render against what was sent. The input is exact (no measurement
-    noise), so the slope is an unbiased loop gain; 1 = faithful."""
+    noise), so the slope is an unbiased loop gain; 1 = faithful.
+    arrays: if given, filled with the raw "sent" and "back" frames (N, 52)."""
     sent, back = [], []
     for avatar, cal in avatars:
         for b, p in zip(blend, pose):
@@ -231,6 +233,8 @@ def closed_loop(m: ArkitToFlame, r, tracker, avatars: list, blend: np.ndarray, p
                 continue
             sent.append(b); back.append(cal.apply(c.blend))
     sent, back = np.array(sent), np.array(back)
+    if arrays is not None:
+        arrays.update(sent=sent, back=back)
     out = {}
     for j, name in enumerate(ARKIT_52):
         if sent[:, j].std() < 0.03:
