@@ -322,7 +322,7 @@ Measured between two headless clients on one laptop, 25 codes/s from `d11_512.y4
 ## Personal refiner (`--my-refiner`)
 
 A student fine-tuned on your own face draws you much closer to GAGAvatar's full-quality refiner. Trial on an unseen face: 26.1 → 31.5 dB, ArcFace 0.85 → 0.92 (`train/refiner/README.md`, "Personal refiner").
-- Make it once with `python -m train.refiner.personalize --reference me.jpg --name me` (~5 min on the RTX 2050).
+- Make it once with `python -m train.refiner.personalize --reference me.jpg --name me` (~14 min on the RTX 2050). Use a sharp, well-lit, frontal photo with a relaxed mouth: the avatar keeps the photo's light and colours.
 - Then call with `--avatar weights\personal\me\avatar.pt --my-refiner weights\personal\me\refiner.pt`.
 - It is sent once with your reference set (~3 MB) and used for your face by every peer running GAGAvatar.
 - The log says "avatar ready … with their personal refiner".

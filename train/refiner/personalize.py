@@ -5,6 +5,9 @@ Why (8 Dec 2026, trial on s5, a public face the student never saw):
 1,500 steps (8.4 min on the RTX 2050) took held-out expressions from 26.09 to
 31.54 dB PSNR against the teacher, SSIM 0.931 -> 0.967, ArcFace identity
 0.849 -> 0.916. Most of it comes in the first 500 steps.
+A face the shared student draws badly (the author's photo, 25.04 dB) gains more
+from a longer run: 800 steps at lr 1e-4 gave 28.60 dB, ArcFace 0.932; 2,500 at
+lr 2e-4 gave 29.42 dB, 0.951 (14 min on the 2050). That is now the default.
 
 Enrol once, on your own GPU (your face never leaves the machine except, as
 usual, to the people you call):
@@ -82,9 +85,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     src.add_argument("--avatar", help="a pre-tracked identity (.pt/.npz, as the app's --avatar)")
     ap.add_argument("--name", required=True, help="output folder name under weights/personal/")
     ap.add_argument("--student", default=str(STUDENT), help="the shared student to start from")
-    ap.add_argument("--steps", type=int, default=800, help="fine-tune steps (~0.34 s each on the RTX 2050)")
+    ap.add_argument("--steps", type=int, default=2500, help="fine-tune steps (~0.34 s each on the RTX 2050)")
     ap.add_argument("--batch", type=int, default=4)
-    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--pairs", default=str(POOL_V2 if POOL_V2.is_file() else ""),
                     help="FLAME code pool (default: map v2's, else train.py's default)")
     ap.add_argument("--out-root", default=str(OUT_ROOT))

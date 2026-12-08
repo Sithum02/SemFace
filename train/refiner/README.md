@@ -297,6 +297,14 @@ python -W ignore -u -m train.refiner.train --refs --preset base5 \
     --gs-device cpu --perceptual lpips-alex --w-id 0.1 --run-dir outputs/refiner/v5 --out weights/refiner/student_v5.pt --onnx --resume
 ```
 
+**Queued (8 Dec, 18:20):** `train/refiner/v5_chain.sh`, tmux `sfv5`, log `~/semface_data/v5_chain.log`.
+- It waits for the base5 and v4 chains (their evaluations must run on the old code) and for the FFHQ chains.
+- FFHQ: `train/data/ffhq_chain.sh` runs shards 0–3 (4,814 faces kept of 5,188). Shards 4–11 come after, via `~/semface_data/ffhq_more.sh`.
+- It copies the staged v5 files from `~/semface_data/v5_stage` into the tree. The files it replaces are kept in `~/semface_data/v5_prev`.
+- It picks the GPU with the most free memory (≥ 8 GB).
+- It scores v3, base5, v4_id and v4_ctrl on the FFHQ val faces (231 people no student has trained on), then trains v5 and evaluates it the same way and on the v4 sets.
+- If an A/B goes the other way, stop it and rerun under a new name, because `--resume` would pick up the old run: `NAME=v5b PRESET=base INIT=outputs/refiner/v4_id/ckpt_last.pt` and/or `W_ID=0`.
+
 ## Personal refiner (8 Dec 2026): one student per face
 
 **Idea.** The shared student must draw every face, and unseen faces stay ~3–5 dB behind the teacher. Fine-tuned on one face, it nearly matches the teacher on that face. Each person enrols once on their own GPU, and the call sends their personal refiner to the peer once, with the reference set.
@@ -308,7 +316,22 @@ python -W ignore -u -m train.refiner.train --refs --preset base5 \
 | shared student v3 | 26.09 dB | 0.931 | 0.849 |
 | **personal (s5)** | **31.54 dB** | **0.967** | **0.916** |
 
-In-training validation is already 31.9 dB at step 500 (~3 min), so the tool's default is 800 steps.
+In-training validation is already 31.9 dB at step 500 (~3 min), so the tool's default was 800 steps.
+
+**A hard face** (the author's portrait photo, which the shared student draws at only 25.04 dB; s42 is 29.90) gains more from a longer run:
+
+| | PSNR vs teacher | SSIM | ArcFace vs teacher |
+|---|---|---|---|
+| shared student v3 | 25.04 dB | 0.908 | 0.891 |
+| 800 steps, lr 1e-4 (6 min) | 28.60 dB | 0.943 | 0.932 |
+| **2,500 steps, lr 2e-4 (14 min)** | **29.42 dB** | **0.950** | **0.951** |
+
+The default is now 2,500 steps at lr 2e-4.
+
+End to end, the author's webcam clip (346 frames) drives the photo's avatar. Expression corr (`demo_video`, the render re-tracked against the camera) is 0.678 with the shared student, 0.701 at 800 steps, **0.724** at 2,500 steps and 0.733 with the teacher. Identity vs the camera is 0.692 → 0.703 (teacher 0.705).
+
+A webcam frame as the reference scores higher on identity vs the camera (0.761, older map), because it copies that session's light and look. Visually, though, it is grey and soft, while the photo's avatar is sharp and well lit. For a demo, use a good photo.
+
 
 **Use:**
 ```powershell
