@@ -44,6 +44,19 @@ Timed with random weights by `bench/bench_refiner_candidates.py`: fp16, batch 1,
 
 All 9 export to ONNX (opset 17). The `onnx.reference` output matches torch to 1e-5 relative.
 
+**RTX 4060 Laptop GPU** (the friend's laptop, 8 Dec, `tools/bench_receiver.ps1`; files in `outputs/bench/rtx4060/2026-12-08_receiver/`). p50 ms, batch 1, 512² out:
+
+| preset | params | fp16 eager | fp16 CUDA graph | fp32 |
+|---|---|---|---|---|
+| teacher | 48.7 M | 30.0 (autocast) | – | 27.5 |
+| base | 1.52 M | 4.0 | 2.2 | 3.7 |
+| base5 | 3.10 M | 5.1 | 2.5 | 4.3 |
+| wide | 4.10 M | 4.9 | 4.5 | 7.2 |
+| **wide5** | 8.01 M | 6.3 | **4.9** | 7.8 |
+
+- The whole frame with the base student (FLAME → splat → refiner, fp16, no CUDA graph) takes 13.8 ms mean, 17.9 ms p95: **72.6 fps**. Without the refiner that is ~10 ms, so wide5 would make the frame about 15 ms (~65 fps), twice the camera rate. The teacher's whole frame is 41.2 ms in fp32 (24.3 fps) and 48.4 ms in fp16 (20.7 fps).
+- **Decision: train wide5 as the quality tier for 4060-class receivers** (queued on the server after base5, see v5). base and base5 stay the tiers for the RTX 2050, where base5 costs about the same as base.
+
 ## Data (made on the fly, `data.py`)
 
 - **Avatar:** a random reference.
@@ -302,8 +315,9 @@ python -W ignore -u -m train.refiner.train --refs --preset base5 \
 - **Own code tree, `~/semface_v5`.** The v4 A/B in `~/semface` must keep the old code and map until it ends. The tree is a copy of the code (2.8 MB) with the v5 files, linked to `~/semface`'s third_party, checkpoints, outputs and `weights/{mediapipe,refiner}`. `weights/arkit_to_flame` (map v2) is its own copy.
 - **FFHQ faces join while it trains.** It started with 4,347 FFHQ + 256 HDTF/public avatars (512 held, 16 swapped every 200 steps). `--rescan-every 1000` re-lists the tracked folders, and new files join the bank's rotation pool (`AvatarBank.add`).
   - `train/data/ffhq_export_loop.sh` (tmux `sfexport`) exports every 30 min while the FFHQ chains run.
-  - Shards 4–11 (~9k more people) are being filtered and tracked by `~/semface_data/ffhq_more.sh`.
+  - Shards 4–11 (tmux `ffhqB`): 9,544 more people passed the filter. Tracking them takes ~2.5 s each, about 6.5 h (until ~03:30 on 9 Dec).
 - At the end it evaluates v5 and every earlier student on the FFHQ val faces (230 people nobody trained on), and v5 on the v4 sets.
+- **wide5, the quality tier** (`NAME=v5w PRESET=wide5 INIT=none LR=5e-4 WARMUP=1000`; `~/semface_data/launch_v5w.sh`, tmux `sfv5w`, server GPU1). It trains from scratch on the same data as soon as base5's chain ends (~11:00 on 9 Dec). It uses its own copy of the chain script, `v5w_chain.sh`, because the running `v5_chain.sh` must not be edited. The RTX 4060 runs it in 4.9 ms (see Candidates).
 
 ## Personal refiner (8 Dec 2026): one student per face
 

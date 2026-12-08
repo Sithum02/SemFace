@@ -20,6 +20,13 @@ map's input side: W <- P W (y = x W + b, x' = x P). Repeat: each round
 measures the residual loop. Score the result with tools/compare_maps.py on
 avatars it was not fitted on.
 
+First run (8 Dec, J fitted on the clean real frames, 8 avatars x 400 frames,
+alpha 0.6): round 1 improved slightly (mean corr 0.758 -> 0.768), then rounds 2-3
+degraded (0.714, 0.703; lowerDown corr 0.62 -> 0.19), and the funnel slope did
+not rise (0.39 -> 0.34) despite a 1.4-1.6 diagonal gain. In speech the channels
+move together, so J from those frames is confounded and its inverse amplifies
+the error. Hence --excite: J from a second pass with independent nudges.
+
     python tools/fit_map_loop_inverse.py --map weights/arkit_to_flame/gagavatar_synth.npz \\
         --refs-from-tracked outputs/refiner/tracked_public --n-refs 8 --codes "outputs/codes_public/*.npz" \\
         --frames 400 --iters 3 --out outputs/map_v3/loopinv.npz
@@ -103,6 +110,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-std", type=float, default=0.02, help="inputs that move less are left alone")
     ap.add_argument("--min-corr", type=float, default=0.3, help="channels the loop sees worse are left alone")
     ap.add_argument("--no-symmetric", action="store_true", help="don't mirror the compensator left/right")
+    ap.add_argument("--excite", type=float, default=0.0,
+                    help="fit J on a second pass with independent Gaussian nudges of this std on every active "
+                         "channel (identifies crosstalk that natural speech confounds; 0 = fit on the clean pass)")
     ap.add_argument("--seed", type=int, default=100, help="frame sampling (compare_maps scores on seed 8)")
     ap.add_argument("--out", required=True, help="the new map (.npz)")
     ap.add_argument("--json", help="per-round numbers (default: next to --out)")
@@ -149,11 +159,24 @@ def main(argv: list[str] | None = None) -> int:
                           ("jawOpen", "mouthFunnel", "mouthLowerDownLeft", "mouthPucker", "eyeBlinkLeft",
                            "browInnerUp") if k in loop))
         rounds.append(row)
+        dump = Path(args.out).with_name(Path(args.out).stem + f"_round{it}.npz")
+        dump.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(dump, sent=arrays["sent"], back=arrays["back"])
         if it == args.iters:
             break
-        sent, back = arrays["sent"], arrays["back"]
-        active = sent.std(0) >= args.min_std
+        active = arrays["sent"].std(0) >= args.min_std
         ctrl = active & np.array([loop.get(n, {}).get("corr", 0.0) >= args.min_corr for n in ARKIT_52])
+        if args.excite > 0:
+            # natural speech moves channels together (funnel with jaw), so their effects cannot be told
+            # apart; independent nudges on every active channel identify each one's own effect
+            rng = np.random.default_rng([args.seed, it, 7])
+            bx = b + rng.normal(0.0, args.excite, b.shape).astype(np.float32) * active
+            ex: dict = {}
+            closed_loop(m, r, tracker, avatars, bx, p, arrays=ex)
+            np.savez(dump.with_name(dump.stem + "_excited.npz"), sent=ex["sent"], back=ex["back"])
+            sent, back = ex["sent"], ex["back"]
+        else:
+            sent, back = arrays["sent"], arrays["back"]
         J = fit_response(sent, back, active, args.ridge)
         P = compensator(J, ctrl, args.mu, args.alpha, args.max_gain, symmetric=not args.no_symmetric)
         P_total = P_total @ P

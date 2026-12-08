@@ -42,7 +42,7 @@ Laptop tests: **237 pass** (7 Dec, 01:30).
 ## Key numbers so far
 - **Baselines** (3 sample clips, 256², 25 fps, low delay). BD-rate vs VVC on PSNR-Y: SVT-AV1 **+10 %**, libaom **+26 %**, x265 **+45 %**, x264 **+159 %**.
   - VVC's lowest point is about **2.9 kbps**, with CSIM about 0.33 at 3.3 kbps. The others bottom out at 5–9 kbps.
-- **RTX 4060 Laptop GPU** (the friend's laptop, Ryzen 7 7840HS, driver 591.44; kit `run_4060.ps1`, 300 frames at 512²; `outputs/results/results/`). Full GAGAvatar frame (FLAME → splat → refiner):
+- **RTX 4060 Laptop GPU** (the friend's laptop, Ryzen 7 7840HS, driver 591.44; kit `run_4060.ps1`, 300 frames at 512²; `outputs/bench/rtx4060/2026-12-07_kit/`; re-run 8 Dec with `tools/bench_receiver.ps1`, `outputs/bench/rtx4060/2026-12-08_receiver/`: same figures, and the wide5 refiner takes 4.9 ms with a CUDA graph, so it fits a 4060 at ~65 fps). Full GAGAvatar frame (FLAME → splat → refiner):
 
   | | ms mean / p95 | fps | VRAM | RTX 2050 |
   |---|---|---|---|---|

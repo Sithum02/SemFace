@@ -12,7 +12,11 @@
 # At the end it evaluates v5 and every earlier student on the same sets, FFHQ val included.
 #   tmux new -s sfv5 'bash ~/semface_v5/train/refiner/v5_chain.sh 2>&1 | tee -a ~/semface_data/v5_chain.log'
 # Options: PRESET, INIT, W_ID=0 (if the identity loss loses its A/B; with a new NAME, since
-# --resume would continue the old run), GPU=N (skip the auto pick), STEPS, BANK, MIN_FFHQ.
+# --resume would continue the old run), GPU=N (skip the auto pick), STEPS, BANK, MIN_FFHQ,
+# LR, WARMUP. INIT=none trains from scratch (then use the trainer's LR=5e-4 WARMUP=1000), e.g.
+# the wide5 quality tier: NAME=v5w PRESET=wide5 INIT=none LR=5e-4 WARMUP=1000 MIN_FREE=10000.
+# Never edit this file on the server while a chain runs it (bash reads it as it goes): deploy a
+# changed copy under another name.
 set -uo pipefail
 source ~/semface/env-train.sh
 cd ~/semface_v5 || exit 1
@@ -27,6 +31,11 @@ MIN_FREE=${MIN_FREE:-8000}
 MIN_FFHQ=${MIN_FFHQ:-1000}
 GPU=${GPU:-auto}
 NAME=${NAME:-v5}
+LR=${LR:-1e-4}
+WARMUP=${WARMUP:-500}
+WAIT_FOR=${WAIT_FOR:-}   # start when no process matches this (pgrep -f). Anchor it, e.g.
+                         # '^bash train/refiner/ab_chain\.sh': unanchored, it also matches the
+                         # tmux command line that set WAIT_FOR, and the chain waits forever
 D=~/semface_data
 T=$D/refiner_tracked
 PAIRS=outputs/refiner/server_seed/flame_codes_v2.npz
@@ -44,7 +53,7 @@ train() {
   CUDA_VISIBLE_DEVICES=$GPU python -W ignore -u -m train.refiner.train --refs --preset "$PRESET" \
       --refs-from-tracked "$T/train" "$T/ffhq_train" --holdout-from-tracked "$T/holdout" \
       --bank-size "$BANK" --rotate-every 200 --rotate-n "$ROTATE_N" --rescan-every 1000 \
-      --pairs "$PAIRS" --codes "outputs/codes_public/*.npz" --init "$INIT" --lr 1e-4 --warmup 500 \
+      --pairs "$PAIRS" --codes "outputs/codes_public/*.npz" "${INIT_ARGS[@]}" --lr "$LR" --warmup "$WARMUP"\
       --steps "$STEPS" --batch 8 --buffer 256 --buffer-device cpu --fresh 4 --teacher-chunk "$CHUNK" --gs-device cpu \
       --perceptual lpips-alex --w-id "$W_ID" --log-every 100 --ckpt-every 1000 --sample-every 2000 --export-minutes 30 \
       --val 8 --val-holdout 8 --run-dir "outputs/refiner/$NAME" --out "weights/refiner/student_$NAME.pt" --onnx --resume \
@@ -52,7 +61,15 @@ train() {
   return "${PIPESTATUS[0]}"
 }
 
-[ -f "$INIT" ] || { log "no checkpoint at $INIT"; exit 1; }
+while [ -n "$WAIT_FOR" ] && pgrep -f "$WAIT_FOR" >/dev/null; do
+  log "waiting for $WAIT_FOR to end"
+  sleep 600
+done
+INIT_ARGS=()
+if [ "$INIT" != none ]; then
+  [ -f "$INIT" ] || { log "no checkpoint at $INIT"; exit 1; }
+  INIT_ARGS=(--init "$INIT")
+fi
 [ -f "$PAIRS" ] || { log "no code pool at $PAIRS"; exit 1; }
 [ -f "$INSIGHTFACE_HOME/models/buffalo_l/w600k_r50.onnx" ] || { log "no ArcFace model in $INSIGHTFACE_HOME"; exit 1; }
 while [ "$(ls "$T/ffhq_train" 2>/dev/null | grep -c '\.pt$')" -lt "$MIN_FFHQ" ]; do
@@ -72,7 +89,7 @@ if [ "$GPU" = auto ]; then
 fi
 log "GPU $GPU ($(nvidia-smi --query-gpu=memory.free --format=csv,noheader -i "$GPU") free)"
 
-log "training $NAME ($PRESET from $INIT, identity weight $W_ID, bank $BANK rotating $ROTATE_N/200 steps) to step $STEPS"
+log "training $NAME ($PRESET from $INIT, lr $LR, identity weight $W_ID, bank $BANK rotating $ROTATE_N/200 steps) to step $STEPS"
 train; rc=$?
 if [ "$rc" -ne 0 ] && grep -q "out of memory" "outputs/refiner/$NAME.log"; then
   CHUNK=1
