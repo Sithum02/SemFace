@@ -6,9 +6,12 @@
 # this laptop and the key never leaves it. Start the relay on the server first (setup/server.md §8, --delay 7).
 # Both laptops must be on the same Wi-Fi or phone hotspot. Run tools\call_firewall.ps1 -Ports once first (admin).
 # Uses the trained fast refiner (weights\refiner\student_base.pt) when present; -Teacher forces GAGAvatar's own.
+# Your personal refiner, when weights\personal\me\ holds one (made once with
+#   .\.venv\Scripts\python.exe -m train.refiner.personalize --reference <your photo> --name me),
+# is used automatically: you appear as that photo's avatar and the guest draws you with it. -NoPersonal turns it off.
 param([switch]$Audio, [switch]$Relay, [string]$Hear = "original", [string]$Speaks = "en",
       [string]$Name = "Host", [string]$Prefix = "", [string]$Room = "fyp", [switch]$NoPreviewSelf,
-      [switch]$Teacher)
+      [switch]$Teacher, [string]$Me = "me", [switch]$NoPersonal)
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 Set-Location $repo
@@ -50,4 +53,9 @@ if ($Audio -or $Relay) {
 if ($NoPreviewSelf) { $a += "--no-preview-self" }
 $student = Join-Path $repo "weights\refiner\student_base.pt"
 if ((-not $Teacher) -and (Test-Path $student)) { $a += @("--refiner-ckpt", $student); Write-Host "fast refiner: $student" }
+$personal = Join-Path $repo "weights\personal\$Me"
+if ((-not $NoPersonal) -and (Test-Path "$personal\avatar.pt") -and (Test-Path "$personal\refiner.pt")) {
+  $a += @("--avatar", "$personal\avatar.pt", "--my-refiner", "$personal\refiner.pt")
+  Write-Host "personal refiner: $personal (you appear as its photo; -NoPersonal to turn off)"
+}
 & $py @a

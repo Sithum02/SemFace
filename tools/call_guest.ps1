@@ -7,12 +7,13 @@
 #   ... -Teacher                     GAGAvatar's own refiner: sharper, ~24 fps on the RTX 4060 (fp32 there)
 #   ... -Transport relay             skip the direct link (a network that drops UDP between the laptops)
 #   ... -DryRun                      print the command and stop
+#   ... -NoPersonal                  don't send refs\<Avatar>_refiner.pt (that face's personal refiner) even if present
 # Layout: the kit folder holds .venv, refs\, torch_home\ and repo\ (a git checkout: `git pull` updates it).
 param([Parameter(Mandatory = $true)][string]$Server, [switch]$Audio, [string]$Avatar = "s42",
       [string]$Name = "Guest", [string]$Room = "fyp", [switch]$Teacher,
       [string]$Hear = "original", [string]$Speaks = "en",
       [ValidateSet("auto", "direct", "relay")][string]$Transport = "auto",
-      [string]$Python = "", [switch]$DryRun)
+      [string]$Python = "", [switch]$DryRun, [switch]$NoPersonal)
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $kit = Split-Path $repo -Parent
@@ -41,6 +42,9 @@ if ($Audio) { $a += @("--relay", "ws://${Server}:8770/v1/conf", "--voice-transpo
 else { $a += "--no-audio" }
 $student = Join-Path $repo "weights\refiner\student_base.pt"
 if ((-not $Teacher) -and (Test-Path $student)) { $a += @("--refiner-ckpt", $student) }
+# that face's personal refiner (train/refiner/personalize.py --avatar refs\<Avatar>_tracked.pt), sent once to the host
+$personal = Join-Path $kit "refs\${Avatar}_refiner.pt"
+if ((-not $NoPersonal) -and (Test-Path $personal)) { $a += @("--my-refiner", $personal); Write-Host "personal refiner: $personal" }
 # measured 7 Dec on the RTX 4060: GAGAvatar's own refiner runs 24 fps in fp32 but 19.6 in fp16
 if ($Teacher) { $a += "--no-fp16" }
 if ($DryRun) { Write-Host "$py $($a -join ' ')"; Write-Host "TORCH_HOME=$env:TORCH_HOME"; return }
