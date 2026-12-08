@@ -123,7 +123,8 @@ def test_gagavatar_adapter_glue(fake_repo, tmp_path):
                "shapecode": np.zeros(300, np.float32),
                "transform_matrix": np.concatenate([np.eye(3), [[0], [0], [9.3]]], 1).astype(np.float32)}
     av = r.build_from_tracked(tracked)
-    assert av.reference.shape == (512, 512, 3) and av.meta["n_gaussians"] == 5023 + 200
+    assert av.reference.shape == (512, 512, 3) and av.meta["n_gaussians_total"] == 5023 + 200
+    assert 5023 <= av.meta["n_gaussians"] <= 5023 + 200    # never-drawn ones pruned (prune_invisible)
     d = SyntheticDriver()
     out = r.render_flame(av, d.flame(3))
     assert out.shape == (64, 64, 3) and out.dtype == np.uint8
@@ -157,3 +158,19 @@ def test_fp16_overflow_frames_are_redone_in_fp32():
     assert r.fp16_fallbacks == 1
     r.refine(torch.zeros(2, 32, 8, 8, device="cuda"))   # all finite: no fallback
     assert r.fp16_fallbacks == 1
+
+
+def test_prune_invisible_drops_only_gaussians_that_cannot_be_drawn():
+    torch = pytest.importorskip("torch")
+    from semface.render.gagavatar import ALPHA_SKIP, prune_invisible
+    n_flame, n = 4, 10
+    op = torch.tensor([0.0, 0.001, 0.5, 0.0,                 # FLAME block: kept whatever the opacity
+                       0.0, ALPHA_SKIP * 0.999, ALPHA_SKIP, 0.3, 0.001, 0.9]).reshape(1, n, 1)
+    gs = {"xyz": torch.arange(n * 3, dtype=torch.float32).reshape(1, n, 3), "opacities": op,
+          "colors": torch.randn(1, n, 32)}
+    out = prune_invisible(gs, keep_first=n_flame)
+    kept = [0, 1, 2, 3, 6, 7, 9]                             # order unchanged
+    assert torch.equal(out["xyz"], gs["xyz"][:, kept]) and torch.equal(out["colors"], gs["colors"][:, kept])
+    assert out["xyz"].is_contiguous()
+    everything = {k: v[:, kept] for k, v in gs.items()}
+    assert prune_invisible(everything, keep_first=n_flame) is everything   # nothing to drop: same dict

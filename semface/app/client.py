@@ -53,9 +53,9 @@ from semface.code.calibration import NeutralCalibration
 from .codec import (RENDERERS, TRACKERS, ReceiverCodec, SenderCodec, calibration_from_images,
                     decode_reference_jpeg, encode_reference_image, load_reference_rgb,
                     load_tracked_avatar, make_renderer, make_tracker, normalize_tracked,
-                    pack_tracked_avatar, split_reference_set)
-from .media import (AVSync, CameraReader, ClockSync, LatestSlot, MicReader, RateMeter,
-                    SpeakerMixer, VideoFileReader, capture_clock_ms, grab_video_frames,
+                    pack_tracked_avatar, split_reference_items)
+from .media import (AVSync, CameraReader, ClockSync, FramePacer, LatestSlot, MicReader, RateMeter,
+                    SpeakerMixer, VideoFileReader, capture_clock_ms, clock_ms_at, grab_video_frames,
                     list_devices, probe_input_rate, render_aim)
 from .opus_codec import SAMPLE_RATE
 from .peer import (DEFAULT_STUN, RELAY_AFTER_S, NeuralPeer, build_ice_servers,
@@ -225,6 +225,15 @@ class ConferenceApp:
         # Your reference frames: a pre-tracked identity, files, or frames from
         # the --video clip.
         self.tracked_avatar: Optional[dict] = None
+        # Your personal refiner (train/refiner/personalize.py): a student
+        # fine-tuned on your face, sent once with your reference set so peers
+        # (and your preview) draw you with it.
+        self.my_refiner: Optional[bytes] = None
+        if getattr(args, "my_refiner", None):
+            from semface.render.fast_refiner import load_student, to_bytes
+            self.my_refiner = to_bytes(load_student(args.my_refiner))
+            print(f"  personal refiner: {os.path.basename(args.my_refiner)} "
+                  f"({len(self.my_refiner) / 1e6:.1f} MB, sent once with your reference)")
         if args.avatar:
             self.tracked_avatar = load_tracked_avatar(args.avatar)
             self.reference_rgb = [self.tracked_avatar["image"]]
@@ -251,7 +260,9 @@ class ConferenceApp:
             self.source = VideoFileReader(args.video, max_side=max(args.width, args.height))
             print(f"  video: {args.video} (looped, {self.source.fps:.0f} fps)")
         elif args.camera >= 0:
-            self.source = CameraReader(args.camera, args.width, args.height)
+            self.source = CameraReader(args.camera, args.width, args.height, fps=args.camera_fps,
+                                       backend=args.camera_backend)
+            print(f"  camera: {self.source.name}, {args.width}x{args.height}, asked for {args.camera_fps:g} fps")
         self._calib_frames: Optional[list] = None    # raw blends while calibrating on camera
         if self.source is not None:
             print(f"  tracker: {args.tracker}")
@@ -312,12 +323,15 @@ class ConferenceApp:
     def _encode_references(self, frames: list) -> list:
         """The reference set as sent: JPEG frames, plus the tracked avatar
         when there is one (codec.pack_tracked_avatar)."""
+        extra = (self.tracked_avatar is not None) + (self.my_refiner is not None)
         jpegs = [encode_reference_image(f, max_dim=self.args.reference_max_dim,
                                         quality=self.args.reference_quality,
                                         fmt=getattr(self.args, "reference_format", "jpeg"))
-                 for f in frames[:P.MAX_REFERENCE_FRAMES - 1]]
+                 for f in frames[:P.MAX_REFERENCE_FRAMES - max(extra, 1)]]
         if self.tracked_avatar is not None:
             jpegs.append(pack_tracked_avatar(self.tracked_avatar))
+        if self.my_refiner is not None:
+            jpegs.append(self.my_refiner)
         return jpegs
 
     def _should_track(self) -> bool:
@@ -382,28 +396,28 @@ class ConferenceApp:
         """Camera / video -> tracker -> SemanticCode packet -> every peer."""
         if self.source is None or self.sender is None:
             return
-        period = 1.0 / max(self.args.fps, 1)
-        next_tick = time.perf_counter()
-        last_id = None
+        pacer = FramePacer(self.args.fps)           # every new frame, at most --fps a second
+        stamped = getattr(self.source, "read_stamped", None)
         while self.running:
-            now = time.perf_counter()
-            if now < next_tick:
-                time.sleep(min(period, next_tick - now))
-                continue
-            next_tick = max(now, next_tick + period)
-
             frame_id = getattr(self.source, "frame_id", None)
-            if frame_id is not None and frame_id == last_id:
-                continue                            # no new frame since last time
-            frame = self.source.read()
+            now = time.perf_counter()
+            wait = pacer.wait_s(frame_id, now)
+            if wait > 0:
+                time.sleep(wait)
+                continue
+            if stamped is not None:
+                frame, t_frame, frame_id = stamped()  # frame and id read together
+            else:
+                frame, t_frame = self.source.read(), None
             if frame is None:
                 continue
-            last_id = frame_id
+            pacer.taken(frame_id, now)
 
             # Stamped at the grab, not after tracking: the timestamp has to mark
             # when the expression happened, or the far side lines its render up
-            # against our tracking time and the face trails the voice.
-            cap_t_ms = capture_clock_ms()
+            # against our tracking time and the face trails the voice. The
+            # source's own arrival time when it has one (no polling delay).
+            cap_t_ms = clock_ms_at(t_frame) if t_frame else capture_clock_ms()
 
             t0 = time.perf_counter()
             try:
@@ -598,7 +612,8 @@ class ConferenceApp:
         try:
             with self._ref_lock:
                 codec = self._new_codec()
-                codec.set_reference(self.reference_rgb, tracked=self.tracked_avatar)
+                codec.set_reference(self.reference_rgb, tracked=self.tracked_avatar,
+                                    refiner=self.my_refiner)
                 self.self_codec = codec
         except Exception as exc:
             self._notices.put(f"Can't preview your avatar: {exc}")
@@ -646,6 +661,9 @@ class ConferenceApp:
                 self.tracked_avatar = (self._track_own_reference(frames[0])
                                        if self._should_track() else None)
                 self.args.avatar = None
+                if self.my_refiner is not None:     # it was fitted to the old face
+                    self.my_refiner = None
+                    self._notices.put("Personal refiner off: it belongs to your previous reference")
                 jpegs = self._encode_references(frames)
                 if self.self_codec is not None:
                     self.self_codec.set_reference(frames, tracked=self.tracked_avatar)
@@ -683,17 +701,18 @@ class ConferenceApp:
             if serial != remote.ref_serial:
                 return                              # an even newer set has arrived
             try:
-                jpegs, tracked = split_reference_set(images)
+                jpegs, tracked, refiner = split_reference_items(images)
                 frames = [decode_reference_jpeg(j) for j in jpegs]
                 t0 = time.perf_counter()
-                remote.codec.set_reference(frames, tracked=tracked)
+                remote.codec.set_reference(frames, tracked=tracked, refiner=refiner)
             except Exception as exc:
                 remote.status = f"avatar failed: {exc}"
                 log.warning("[%s] %s", remote.name, remote.status)
                 return
         remote.status = ""
-        log.info("[%s] avatar ready from %d frames (%.0f ms)", remote.name, len(frames),
-                 (time.perf_counter() - t0) * 1000)
+        personal = bool(remote.codec.avatar is not None and remote.codec.avatar.meta.get("personal_refiner"))
+        log.info("[%s] avatar ready from %d frames (%.0f ms)%s", remote.name, len(frames),
+                 (time.perf_counter() - t0) * 1000, ", with their personal refiner" if personal else "")
 
     # ── peer lifecycle ───────────────────────────────────────────────────────
 
@@ -957,8 +976,10 @@ class ConferenceApp:
             generated = codec.reference_bgr if status == "noface" else codec.last_frame_bgr
 
         if self.sender is not None:
+            cam_fps = getattr(self.source, "delivered_fps", None)
             subtitle = (f"{self._tx_video.pps():.1f} fps sent   "
-                        f"motion {self._tx_video.kbps():.2f} kbps   "
+                        + (f"camera {cam_fps:.0f} fps   " if cam_fps else "")
+                        + f"motion {self._tx_video.kbps():.2f} kbps   "
                         f"track {self._track_ms:.0f} ms")
             if codec is not None:
                 subtitle += (f"   self render {self._self_renders.pps():.1f} fps "
@@ -1113,6 +1134,9 @@ def parse_args(argv=None):
                         "Needs no face tracker on any machine; your neutral face is then "
                         "measured on your first second of camera. (An image path here is "
                         "taken as --reference, as in older versions.)")
+    p.add_argument("--my-refiner", default=None, metavar="PT",
+                   help="Your personal refiner (train/refiner/personalize.py, made with the same "
+                        "--avatar): sent once (~3 MB) so peers draw your face with it")
     p.add_argument("--send-tracked", action=argparse.BooleanOptionalAction, default=None,
                    help="Track your reference here and send the result, so receivers need no "
                         "tracker (default: on with --renderer gagavatar)")
@@ -1163,9 +1187,14 @@ def parse_args(argv=None):
     g.add_argument("--camera", "-c", type=int, default=0,
                    help="Camera index, or -1 to run without one (no video sent; "
                         "useful for a second, listen-only client on one machine)")
+    g.add_argument("--camera-backend", choices=("auto", "msmf", "dshow"), default="auto",
+                   help="Windows capture API. auto = Media Foundation, else DirectShow; on the user's laptop "
+                        "DirectShow delivered 16.7 fps and Media Foundation 30 (8 Dec 2026)")
+    g.add_argument("--camera-fps", type=float, default=30.0, help="Frame rate asked of the camera")
     g.add_argument("--width", type=int, default=640)
     g.add_argument("--height", type=int, default=480)
-    g.add_argument("--fps", type=int, default=25, help="Codes sent per second (at most)")
+    g.add_argument("--fps", type=int, default=30,
+                   help="Codes sent per second, at most (the camera's rate when slower; 25 until 8 Dec)")
     g.add_argument("--max-render-fps", type=float, default=0,
                    help="Cap the render rate per remote peer (0 = as fast as the GPU allows)")
     g.add_argument("--fp16", action=argparse.BooleanOptionalAction, default=True,

@@ -159,3 +159,164 @@ v2 resumed v1's checkpoint (step 14,189) and trained another 3 h on the laptop R
 - The in-training unseen validation (1 sample per hold-out, so noisy) peaked around 27.3 dB at steps 30–40k and ended at 26.6 dB.
 - More identities (HDTF on the server or Kaggle) remain the main lever for unseen faces.
 - Grids: `outputs/refiner/eval_v{1,2}_{seen,unseen}.png`.
+
+## v3 (8 Dec 2026): HDTF identities on the server, now the default
+
+The aim is unseen faces: v2 reaches 26.4 dB on new people against 29.7 dB on people it has seen. v3 continues from v2's checkpoint, with 224 HDTF people added to the 32 public avatars. Same architecture, so the speed is unchanged.
+
+**Result: accepted.** v3 is now `weights/refiner/student_base.pt` (copied from `student_v3.pt`); v2 stays as `student_base_v2.pt`. It trained 02:27–10:52 on 8 Dec, from v2's step 58,054 to 200,000, at 0.21 s/step and 23.0 GB peak.
+
+`evaluate.py`, PSNR / SSIM against the teacher, seed 123:
+
+| | v2 | **v3** |
+|---|---|---|
+| server, unseen: 4 public hold-outs (16 each) | 26.16 dB | **26.82 dB**, LPIPS 0.057 |
+| server, seen: s7, s42 (16 each) | 29.74 dB | **29.89 dB** |
+| server, all 19 held-out people: 15 HDTF val + 4 public (4 each) | 27.34 dB / 0.917 / LPIPS 0.088 | **29.61 dB / 0.937 / LPIPS 0.039** |
+| laptop, unseen (as in v2's table) | 26.39 dB / 0.916 | **27.12 dB / 0.922** |
+| laptop, per hold-out: s5 / d30 / d19 / s20 | 25.49 / 24.29 / 24.89 / 30.90 | **25.52 / 25.35 / 25.76 / 31.87** |
+| laptop, seen | 29.74 dB | **29.89 dB** |
+
+- v3 beats v2 in PSNR on 18 of the 19 held-out people. On the HDTF val people (in v3's domain, never trained on), 14 of 15 gain 1.1 to 4.2 dB. The exception is WDA_BrianSchatz0: −0.26 dB, though SSIM (0.942 → 0.950) and LPIPS (0.078 → 0.038) still improve. All 4 public hold-outs improve, by 0.3 to 1.3 dB.
+- LPIPS is partly trained on: v3 used LPIPS-Alex as a loss. PSNR and SSIM are not, and they improve too.
+- Visual check (`outputs/refiner/eval_v3_unseen.png` vs `eval_v2_unseen.png`): the error maps are darker overall. The open-mouth smile shows teeth where v2 drew a flat white band, and there are no new artifacts.
+- Server logs and summary: `outputs/refiner/v3_server/`.
+
+**Identity check** (8 Dec, laptop):
+- **`evaluate.py --identity`** (new): ArcFace similarity of the student's render to the teacher's, on the same 6 faces × 16 renders. v2 **0.859**, v3 **0.863**. v3 is higher on all 4 unseen faces (+0.001 to +0.016) and slightly lower on the 2 seen ones (−0.006, −0.008).
+- **End to end against the camera** (`demo_video.py --refiner`, new option; ArcFace over 25 frames):
+
+  | Clip | Teacher | v2 | v3 |
+  |---|---|---|---|
+  | d11 | 0.627 | 0.650 | 0.610 |
+  | d13 | 0.791 | 0.778 | 0.760 |
+  | s18 | 0.919 | 0.840 | 0.845 |
+  | the user's clip (local) | 0.796 | 0.782 | 0.765 |
+
+  v3 averages 0.018 below v2 (3 of 4 clips). With 4 clips that is not significant (p ≈ 0.16). Expression fidelity is the same: mean correlation 0.785 for v2, 0.777 for v3.
+- **Decision:** v3 stays the default. The broad metrics (19 people) and the identity match to the teacher favour it. The end-to-end difference is small and within noise.
+- **The bigger gap:** every student renders only ~0.86 ArcFace-similar to the teacher. That is the largest identity loss in the pipeline: on s18 the teacher scores 0.92 against the camera and the students 0.84. An identity loss in distillation is the next lever. It needs a differentiable ArcFace; the current one runs through `cv2.dnn`.
+
+**Next: the base5 A/B** (`train/refiner/ab_chain.sh`, started 8 Dec 11:12 on GPU1, ~13 h). The 5-level student (3.1 M params; 8.4 ms on a free RTX 2050 against base's 7.9) trains from scratch on exactly v3's data. It runs at 0.23 s/step with a 22.6 GB peak (`expandable_segments`). It replaces v3 only if it wins on the same three server evaluations.
+
+**Inputs.**
+- From the laptop: the vetted public inputs (`setup/server_training.md` §8).
+- On the server: HDTF prepared and tracked (`setup/server_training.md` §9–10). `export_tracked` turns `track_refs`' per-clip results into one file per avatar, by identity split:
+
+```bash
+source ~/semface/env-train.sh
+P=~/semface_data/hdtf/prep; T=~/semface_data/refiner_tracked
+python -m train.refiner.export_tracked hdtf --manifest $P/manifest.jsonl --split train --per-identity 1 --out $T/train
+python -m train.refiner.export_tracked hdtf --manifest $P/manifest.jsonl --split val --per-identity 1 --out $T/holdout
+cp outputs/refiner/tracked_public/*.pt $T/train/ && cp outputs/refiner/tracked_public_holdout/*.pt $T/holdout/
+```
+
+- **Splits are kept.** The HDTF test split (which includes the baseline test people) is never used in training. Validation uses the HDTF val people plus the 4 public hold-outs.
+- **Memory:** one reference per person keeps host memory near 10 GB, at about 31 MB per avatar with `--gs-device cpu`.
+
+**Measured on the server (7 Dec, Quadro RTX 6000, 32 public avatars, batch 8, fresh 4):**
+- **Speed:** with LPIPS-VGG, 0.62 s/step (train 460 ms) and 22.5 GB peak VRAM. With `--perceptual lpips-alex`, **0.21 s/step** (train 88 ms, teacher data 122 ms), so v3 uses Alex. The 256-sample GPU buffer fits.
+- **v2 evaluated on the server** (`evaluate.py`, 16 samples per reference, seed 123): unseen (the 4 public hold-outs) **26.16 dB**, seen (s7, s42) **29.74 dB**. The laptop gave 26.39 / 29.74. The unseen gap is probably the newer DINOv2 hub code the server downloaded, so v3 is compared with the server's v2 numbers.
+
+**Unattended:** `train/refiner/v3_chain.sh` does all of it in one tmux window:
+1. tracks references while `prepare` runs;
+2. after `prepare`: the final manifest and the rest of the tracking;
+3. exports the avatars;
+4. waits for 20 GB free on the GPU;
+5. trains to step 200,000 with LPIPS-Alex;
+6. evaluates.
+
+Re-running it resumes. The manual equivalent is below.
+
+**Run** on a GPU that `nvidia-smi` shows free:
+
+```bash
+mkdir -p outputs/refiner/v3 && cp -n outputs/refiner/server_seed/ckpt_last.pt outputs/refiner/v3/
+CUDA_VISIBLE_DEVICES=1 nohup python -u -m train.refiner.train --refs \
+  --refs-from-tracked ~/semface_data/refiner_tracked/train --holdout-from-tracked ~/semface_data/refiner_tracked/holdout \
+  --pairs outputs/refiner/server_seed/flame_codes.npz --codes "outputs/codes_public/*.npz" \
+  --steps 200000 --batch 8 --buffer 256 --buffer-device cuda --fresh 4 --teacher-chunk 4 --gs-device cpu \
+  --perceptual lpips-alex --ckpt-every 1000 --sample-every 2000 --export-minutes 30 --val 8 --val-holdout 8 \
+  --run-dir outputs/refiner/v3 --out weights/refiner/student_v3.pt --onnx --resume \
+  > outputs/refiner/v3.log 2>&1 &
+```
+
+- The bare `--resume` picks up `outputs/refiner/v3/ckpt_last.pt`. That is the v2 seed the first time and the latest checkpoint after any restart, so re-running the same command continues the run.
+- **Acceptance rule (met, see the table above):** `evaluate.py` on the server beats v2's server numbers: above 26.16 dB on the 4 public hold-outs (16 samples each, seed 123) and no loss on seen faces (29.74 dB). Then confirm on the laptop and check it visually.
+
+## v4 (8 Dec 2026, queued): identity loss
+
+**Why:** student renders are only ~0.86 ArcFace-similar to the teacher's (see v3, "Identity check"). L1, SSIM and LPIPS do not target identity.
+
+**The loss** (`identity.py`, `--w-id`, `--id-model`): `1 - cos(ArcFace(student), ArcFace(teacher))`, where the teacher's embedding carries no gradient.
+- **ArcFace:** insightface buffalo_l R50 (`w600k_r50.onnx`), run node by node with torch ops so gradients reach the student. Only Conv, BatchNorm, PRelu, Add, Flatten and Gemm are needed. It matches `cv2.dnn` to cosine ≥ 0.9998 on 8 teacher renders, and the tests check it against `onnx.reference`.
+- **Alignment:** one fixed five-point crop (`FIVE_POINTS_512`), measured with MediaPipe on 96 teacher renders. GAGAvatar re-frames every head the same way; head yaw spreads the points by about 7–13 px at 112 px. The same warp is applied to the student and the teacher, and there is no MediaPipe in the training loop.
+- **Cost:** about +70 ms/step on the RTX 2050 (batch 4) and +170 MB VRAM.
+
+**Laptop trial** (`--init weights/refiner/student_v3.pt --lr 1e-4 --warmup 200 --steps 3000`, 32 public avatars, batch 4, no LPIPS). `evaluate.py --identity` on 6 faces × 16 renders:
+
+| run | PSNR | SSIM | ArcFace vs teacher | unseen 4: ArcFace |
+|---|---|---|---|---|
+| v3 | 28.07 | 0.931 | 0.863 | 0.850 / 0.845 / 0.907 / 0.882 |
+| control (`--w-id 0`) | 28.27 | 0.933 | 0.870 | 0.858 / 0.852 / 0.905 / 0.886 |
+| **`--w-id 0.1`** | 28.18 | 0.932 | **0.889** | **0.869 / 0.870 / 0.919 / 0.895** |
+| `--w-id 0.3` | 27.98 | 0.930 | 0.892 | 0.872 / 0.869 / 0.919 / 0.900 |
+
+- At 0.1, identity rises over the control on all 6 faces, unseen ones included (+0.009 to +0.018), for −0.09 dB PSNR. Weight 0.3 adds little identity and costs another 0.2 dB, so v4 uses 0.1.
+- The control shows that the short fine-tune alone accounts for +0.2 dB and +0.007 identity. That is why the server runs a control too.
+
+**Server** (`v4_chain.sh`, tmux `sfv4`; started 8 Dec 16:15 on GPU2, the RTX 5000, because another user's job now shares GPU1; replay buffer in host RAM, teacher chunk 2; ~0.8 s/step, so v4_id ends ~01:00 and v4_ctrl ~10:00 on 9 Dec):
+- v4_id and v4_ctrl each fine-tune from v3 (`--init outputs/refiner/v3/ckpt_last.pt`, EMA weights) for 40k steps at lr 1e-4, on v3's data with LPIPS-Alex.
+- Then v3, base5, v4_id and v4_ctrl are each evaluated with `--identity` (unseen, seen, all 19 held-out people).
+- The ArcFace model is in `~/semface_data/insightface` (`INSIGHTFACE_HOME`, set in the script).
+- **Accept v4_id if** it beats v4_ctrl on identity on the unseen and held-out sets without losing more than ~0.2 dB PSNR. Then confirm end to end with `demo_video.py --refiner` on d11, d13, s18 and the user's clip.
+
+## v5 (planned): base5 or base + identity loss, map v2 codes, thousands of faces
+
+**What changes, and why:**
+- **Codes from map v2.** Map v2 is the live map from 8 Dec, so the receiver's refiner now sees its outputs. `code_pool.py` builds the pool:
+  - map v2 applied to the 80,000 MediaPipe readings in map v2's pairs;
+  - half of the pairs' own sampled FLAME codes, for wider coverage;
+  - the old 2,400 rows.
+
+  Result: `outputs/refiner/server_seed/flame_codes_v2.npz`, 122,491 codes, FLAME rows only, safe for the server. It replaces the 2,400-row pool of v1–v4: median jaw 0.086 vs 0.095 rad, expression L1 p95 74 vs 63. Copy the map (`weights/arkit_to_flame/gagavatar_synth.npz`) too, so `--codes` go through map v2.
+- **Many more faces.** Unseen people are still ~3 dB behind seen ones.
+  - FFHQ (`train/data/ffhq_refs.py`) gives thousands of one-photo identities.
+  - `--refs-from-tracked` now takes several folders. `--bank-size N` holds N avatars at a time and swaps `--rotate-n` of them every `--rotate-every` steps, so the RAM stays bounded: ~15 MB per avatar after pruning, so 512 avatars ≈ 8 GB.
+  - Rotation keeps DINOv2 on the GPU (+0.4 GB) to build new avatars. A swap of 8 costs ~1–2 s.
+- **Gaussian pruning** (`prune_invisible`, exact) halves each avatar's memory and makes every sample's splat ~30 % faster (15.8 → 11.5 ms on the 2050).
+- **Architecture:** base5 if it wins its A/B (it costs 0.5 ms more on the 2050). The identity loss if v4_id beats v4_ctrl.
+
+**Command sketch** (`--init` must be a checkpoint of the same preset; server, after FFHQ is tracked and exported to `~/semface_data/refiner_tracked/ffhq_train`):
+```bash
+python -W ignore -u -m train.refiner.train --refs --preset base5 \
+    --refs-from-tracked ~/semface_data/refiner_tracked/train ~/semface_data/refiner_tracked/ffhq_train \
+    --holdout-from-tracked ~/semface_data/refiner_tracked/holdout --bank-size 512 --rotate-every 200 --rotate-n 8 \
+    --pairs outputs/refiner/server_seed/flame_codes_v2.npz --codes "outputs/codes_public/*.npz" \
+    --init outputs/refiner/v3_base5/ckpt_last.pt --steps 200000 --batch 8 --buffer 256 --buffer-device cpu --fresh 4 \
+    --gs-device cpu --perceptual lpips-alex --w-id 0.1 --run-dir outputs/refiner/v5 --out weights/refiner/student_v5.pt --onnx --resume
+```
+
+## Personal refiner (8 Dec 2026): one student per face
+
+**Idea.** The shared student must draw every face, and unseen faces stay ~3–5 dB behind the teacher. Fine-tuned on one face, it nearly matches the teacher on that face. Each person enrols once on their own GPU, and the call sends their personal refiner to the peer once, with the reference set.
+
+**Trial** (s5, a public face no student had seen; v3 + 1,500 steps, batch 4, lr 1e-4, map v2 code pool; 8.4 min on the RTX 2050 at 0.34 s/step; 32 held-out expressions, `outputs/refiner/personal_trial/`):
+
+| | PSNR vs teacher | SSIM | ArcFace vs teacher |
+|---|---|---|---|
+| shared student v3 | 26.09 dB | 0.931 | 0.849 |
+| **personal (s5)** | **31.54 dB** | **0.967** | **0.916** |
+
+In-training validation is already 31.9 dB at step 500 (~3 min), so the tool's default is 800 steps.
+
+**Use:**
+```powershell
+python -m train.refiner.personalize --reference me.jpg --name me        # or --avatar <tracked .pt>
+python -m semface.app.client ... --avatar weights\personal\me\avatar.pt --my-refiner weights\personal\me\refiner.pt
+```
+- `personalize.py` tracks the photo and saves `avatar.pt` (use it as `--avatar`, so the call builds exactly the avatar the refiner was tuned on). It fine-tunes and writes `refiner.pt` and `report.json` (shared vs personal, on held-out expressions).
+- On the wire: `fast_refiner.to_bytes`, `b"SFRF"` + version + an fp16 `.npz`, read with `allow_pickle=False`. The config is bounds-checked before anything is built. It is ~3 MB for "base", sent once as one more item of the reference set.
+- Receivers attach it to that peer's avatar (`GAGAvatarRenderer.attach_student`). Your own preview uses it too. A receiver that cannot use it, or a bad item, falls back to the shared student.
+- Changing your reference during a call turns it off, because it belongs to the old face.
+- Privacy: `weights/` is git-ignored. Your face goes nowhere it did not go before (the peer already gets your reference).

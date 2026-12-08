@@ -90,16 +90,22 @@ def make_lpips(net: str) -> Optional[nn.Module]:
 
 
 class DistillLoss(nn.Module):
-    """w_l1 * L1 + w_ssim * (1 - SSIM) + w_grad * L1(Sobel) + w_lpips * LPIPS.
+    """w_l1 * L1 + w_ssim * (1 - SSIM) + w_grad * L1(Sobel) + w_lpips * LPIPS
+    [+ w_id * (1 - ArcFace cosine to the teacher), train/refiner/identity.py].
 
     ``perceptual``: "auto" uses LPIPS-VGG, else LPIPS-Alex, if cached;
     "lpips-vgg" / "lpips-alex" require it (error if missing); "none" skips it.
     """
 
     def __init__(self, w_l1: float = 1.0, w_ssim: float = 0.2, w_grad: float = 0.5,
-                 w_lpips: float = 0.1, perceptual: str = "auto") -> None:
+                 w_lpips: float = 0.1, perceptual: str = "auto", w_id: float = 0.0,
+                 id_model: Optional[str] = None) -> None:
         super().__init__()
-        self.w_l1, self.w_ssim, self.w_grad, self.w_lpips = w_l1, w_ssim, w_grad, w_lpips
+        self.w_l1, self.w_ssim, self.w_grad, self.w_lpips, self.w_id = w_l1, w_ssim, w_grad, w_lpips, w_id
+        self.identity: Optional[nn.Module] = None
+        if w_id > 0:
+            from train.refiner.identity import IdentityLoss
+            self.identity = IdentityLoss(id_model)
         self.lpips: Optional[nn.Module] = None
         self.perceptual = "none"
         if perceptual != "none" and w_lpips > 0:
@@ -133,4 +139,7 @@ class DistillLoss(nn.Module):
             # lpips expects -1..1
             terms["lpips"] = self.lpips(pred.clamp(0, 1) * 2 - 1, target * 2 - 1).mean()
             total = total + self.w_lpips * terms["lpips"]
+        if self.identity is not None:
+            terms["id"] = self.identity(pred.clamp(0, 1), target)
+            total = total + self.w_id * terms["id"]
         return total, {k: v.detach() for k, v in terms.items()}

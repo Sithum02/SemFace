@@ -60,7 +60,7 @@ tmux new -s data                         # Ctrl-b d detaches; tmux attach -t dat
 
 Everything long runs inside it, so it survives a dropped ssh connection. `Ctrl-b c` opens a new window, and `Ctrl-b n` goes to the next one.
 
-## 3. uv and a Python 3.12 venv for training
+## 3. uv and a Python 3.11 venv for training
 
 This is a separate venv from the relay's `~/semface/.venv`. The training stack (mediapipe, pytorch3d, the GAGAvatar tracker) must not disturb the speech stack. uv hard-links packages from its cache, so the two copies of torch share disk while the cache exists.
 
@@ -68,17 +68,17 @@ This is a separate venv from the relay's `~/semface/.venv`. The training stack (
 command -v uv || curl -LsSf https://astral.sh/uv/install.sh | sh
 source $HOME/.local/bin/env
 mkdir -p ~/semface ~/semface_data && cd ~/semface
-export UV_CACHE_DIR=~/semface/.cache/uv
-uv venv --python 3.12 .venv-train
+export UV_CACHE_DIR=/mnt/pasindu_drive/uv_cache   # the relay venv's cache (env.sh), on the big drive
+uv venv --managed-python --python 3.11 .venv-train   # uv's own Python: it has Python.h (the system 3.12 has no headers, and python3-dev needs sudo)
 cat > ~/semface/env-train.sh <<'EOF'
 cd ~/semface
 source .venv-train/bin/activate
-export UV_CACHE_DIR=~/semface/.cache/uv HF_HOME=~/semface_hf TORCH_HOME=~/semface/checkpoints/torch_hub
+export UV_CACHE_DIR=/mnt/pasindu_drive/uv_cache HF_HOME=~/semface_hf TORCH_HOME=~/semface/checkpoints/torch_hub
 export CUDA_DEVICE_ORDER=PCI_BUS_ID          # cuda:N = nvidia-smi GPU N
-export PATH=$HOME/semface/bin:$PATH          # a static ffmpeg goes here if the system has none (step 9)
+export PATH=$HOME/semface/bin:$HOME/.local/bin:$PATH   # uv; a static ffmpeg goes in ~/semface/bin if needed (step 9)
 EOF
 source ~/semface/env-train.sh
-python -V                                    # expect 3.12.x
+python -V                                    # expect 3.11.x
 ```
 
 Run `source ~/semface/env-train.sh` in every new shell or tmux window.
@@ -106,6 +106,7 @@ uv pip install --extra-index-url https://miropsota.github.io/torch_packages_buil
 uv pip install numpy scipy av pillow tqdm rich lmdb pyyaml onnx onnx2torch "huggingface_hub[cli]" safetensors \
     pytest scikit-image numba "transformers==4.57.3" omegaconf torchmetrics fvcore colored ipdb faiss-cpu yt-dlp
 uv pip install --no-deps face-alignment                 # --no-deps: it would pull opencv-python and break cv2
+uv pip install lpips                                    # the refiner's perceptual loss (its weights: train/refiner/README.md)
 ```
 
 **OpenCV rule.** Exactly one OpenCV package may be installed: `opencv-contrib-python`. Never install `opencv-python` or `opencv-python-headless` as well; two packages that both provide `cv2` break each other.
@@ -115,12 +116,17 @@ uv pip list | grep -i opencv                            # expect only opencv-con
 python -c "import cv2, mediapipe, av, torch, pytorch3d; print(cv2.__version__, mediapipe.__version__, av.__version__, torch.cuda.is_available())"
 ```
 
+- **MediaPipe needs `libGLESv2.so.2`** (it loads it even for CPU tracking; found 7 Dec: every clip failed with `OSError: libGLESv2.so.2`). The server has libglvnd and the NVIDIA driver's `libGLESv2_nvidia.so.2`, but not the plain name, and installing `libgles2` needs sudo. So link it in our own folder and put that on the library path in `env-train.sh` (never `~/.bashrc`):
+  ```bash
+  mkdir -p ~/semface_libs/gl && ln -sf /lib/x86_64-linux-gnu/libGLESv2_nvidia.so.2 ~/semface_libs/gl/libGLESv2.so.2
+  echo 'export LD_LIBRARY_PATH=$HOME/semface_libs/gl${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}' >> ~/semface/env-train.sh
+  ```
 - **If `import cv2` fails with `libGL.so.1`:** the server has no GUI libraries, and installing them needs sudo. Replace the package with its headless twin of the same version, so there is still exactly one OpenCV:
   ```bash
   V=$(uv pip show opencv-contrib-python | awk '/^Version/{print $2}')
   uv pip uninstall opencv-contrib-python && uv pip install "opencv-contrib-python-headless==$V"
   ```
-- **If there is no pytorch3d wheel for Python 3.12:** recreate the venv with `uv venv --python 3.11 .venv-train` (the laptop's version) and repeat steps 4–5.
+- **Why 3.11, uv-managed (7 Dec):** the server's system Python 3.12 has no `Python.h`, so the rasterizer build failed with `fatal error: Python.h: No such file or directory`. uv's managed 3.11 ships its headers, is the laptop's version, and its torch wheels are already in the relay's cache.
 
 ## 6. GAGAvatar and its rasterizer, built for sm_75
 
@@ -130,13 +136,13 @@ git -c url."https://github.com/".insteadOf="git@github.com:" clone --recurse-sub
 git -c url."https://github.com/".insteadOf="git@github.com:" clone --recurse-submodules https://github.com/xg-chu/diff-gaussian-rasterization.git third_party/diff-gaussian-rasterization-32d
 sed -i '1i #include <cstdint>' third_party/diff-gaussian-rasterization-32d/cuda_rasterizer/rasterizer_impl.h   # gcc 13 fix
 nvcc --version; gcc --version
-TORCH_CUDA_ARCH_LIST=7.5 uv pip install --no-build-isolation ./third_party/diff-gaussian-rasterization-32d
+CC=gcc-12 CXX=g++-12 TORCH_CUDA_ARCH_LIST=7.5 uv pip install --no-build-isolation ./third_party/diff-gaussian-rasterization-32d   # nvcc 12.0 supports gcc <= 12; torch passes CC to nvcc as -ccbin
 python -c "import diff_gaussian_rasterization_32d; print('rasterizer ok')"
 ```
 
 If the build fails:
 
-- **nvcc 12.x complains about gcc 13:** run `export NVCC_APPEND_FLAGS=-allow-unsupported-compiler` and rebuild.
+- **nvcc 12.x complains about gcc 13:** the command above already builds with gcc 12 (`CC=gcc-12 CXX=g++-12`). Delete `third_party/diff-gaussian-rasterization-32d/build` before a rebuild, so no half-built objects are reused.
 - **nvcc is 13.x or missing:** install the CUDA 12.8 toolkit into your home directory, as in `setup/renderer.md` §3 ("nvcc note"), then rebuild.
 
 `track_refs` itself needs only the tracker (pytorch3d + the assets in step 7). The rasterizer is for the renderer jobs (T1–T4).
@@ -181,6 +187,14 @@ python -m pytest -q tests/test_train_data_*.py           # expect 28 passed
 
 Repeat step 8 whenever the code changes. Extracting the tarball leaves the venvs, `third_party/` and `~/semface_data` alone.
 
+**For the refiner (T2), also copy its public inputs** (7 Dec). They are vetted: public faces only, neutral names, no local paths. Rebuild them on the laptop with `python -m train.refiner.export_tracked public --out outputs/refiner/tracked_public --holdout-out outputs/refiner/tracked_public_holdout`:
+- `outputs/refiner/tracked_public/` (32 avatars) and `tracked_public_holdout/` (the 4 evaluation hold-outs);
+- `outputs/refiner/server_seed/ckpt_last.pt`: v2's training checkpoint with its stored arguments removed (they held local paths);
+- `outputs/refiner/server_seed/flame_codes.npz`: only the FLAME rows of `gagavatar_synth_pairs.npz` (that file also names the user's clip);
+- `outputs/codes_public/{d11,d13,s18}.npz` (public clips' codes; never `outputs/codes/`, which holds the user's).
+
+Add them to the tar list: `outputs/refiner/server_seed outputs/refiner/tracked_public outputs/refiner/tracked_public_holdout outputs/codes_public/d11.npz outputs/codes_public/d13.npz outputs/codes_public/s18.npz`.
+
 ## 9. Download HDTF
 
 1. **ffmpeg (yt-dlp needs it to cut and merge).** If `command -v ffmpeg ffprobe` prints nothing, get a static build. It needs no sudo, and `env-train.sh` already puts `~/semface/bin` on the `PATH`.
@@ -197,6 +211,11 @@ Repeat step 8 whenever the code changes. Extracting the tarball leaves the venvs
    cd ~/semface
    git clone --depth 1 https://github.com/MRzzm/HDTF third_party/HDTF
    python baselines/datasets/get_hdtf.py --hdtf-dir third_party/HDTF/HDTF_dataset --out ~/semface_data/hdtf/baseline_sel
+   ```
+
+3a. **If HDTF is already on the drive** (a teammate's download in `/mnt/pasindu_drive/hdtf_raw`, files named `<video>_<n>.mp4`; ask them first): skip 3 and link it instead. Nothing is copied or changed; the links get the `<RD|WDA|WRA>_` names `prepare` needs. The step-12 cleanup then deletes only the links.
+   ```bash
+   python -m train.data.link_hdtf --src /mnt/pasindu_drive/hdtf_raw --hdtf-dir third_party/HDTF/HDTF_dataset --out ~/semface_data/hdtf/raw
    ```
 
 3. **Every annotated clip.** `get_hdtf.py` only picks 12-second test clips. `train.data.hdtf_download` reuses its parser and lists every interval, at 720p by default:

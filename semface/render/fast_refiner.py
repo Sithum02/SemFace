@@ -201,6 +201,64 @@ def load_student(path: Union[str, Path], device: Union[str, torch.device] = "cpu
     return model.half() if half else model
 
 
+# ── wire format (a personal refiner sent to call peers) ────────────────────────
+
+WIRE_MAGIC = b"SFRF"
+WIRE_VERSION = 1
+MAX_WIRE_PARAMS = 20_000_000          # a peer cannot make us build an arbitrarily large model
+
+
+def to_bytes(model: FastRefiner) -> bytes:
+    """A student as bytes for the call: WIRE_MAGIC | version u8 | .npz with
+    the config (JSON) and every weight in fp16 (the student runs in fp16
+    anyway). About 3 MB for "base", sent once. Read with allow_pickle=False,
+    so a peer cannot ship code in it."""
+    import io
+    import json
+
+    import numpy as np
+    arrays = {"config_json": np.frombuffer(json.dumps(model.config.to_dict()).encode(), np.uint8)}
+    for k, v in model.state_dict().items():
+        arrays["w/" + k] = v.detach().cpu().to(torch.float16).numpy()
+    buf = io.BytesIO()
+    np.savez(buf, **arrays)
+    return WIRE_MAGIC + bytes([WIRE_VERSION]) + buf.getvalue()
+
+
+def is_wire_refiner(data: bytes) -> bool:
+    return bytes(data[:4]) == WIRE_MAGIC
+
+
+def from_bytes(data: bytes, device: Union[str, torch.device] = "cpu", half: bool = True) -> FastRefiner:
+    """to_bytes() -> the student, in eval mode. Raises ValueError on anything
+    malformed, of another version, or too large."""
+    import io
+    import json
+    import zipfile
+
+    import numpy as np
+    if not is_wire_refiner(data) or len(data) < 6 or data[4] != WIRE_VERSION:
+        raise ValueError("not a refiner item (or another version)")
+    try:
+        with np.load(io.BytesIO(bytes(data[5:])), allow_pickle=False) as z:
+            cfg = FastRefinerConfig(**json.loads(z["config_json"].tobytes().decode()))
+            weights = {k[2:]: torch.from_numpy(z[k].astype(np.float32)) for k in z.files if k.startswith("w/")}
+    except (KeyError, OSError, ValueError, TypeError, EOFError, zipfile.BadZipFile, json.JSONDecodeError) as exc:
+        raise ValueError(f"corrupt refiner item: {exc}") from exc
+    sane = (cfg.in_ch, cfg.out_ch) == (IN_CHANNELS, RGB_CHANNELS) and cfg.unshuffle in (1, 2, 4)         and len(cfg.widths) <= 7 and max(cfg.widths) <= 512 and max(cfg.enc_blocks + cfg.dec_blocks) <= 8
+    if not sane or sum(int(np.prod(w.shape)) for w in weights.values()) > MAX_WIRE_PARAMS:
+        raise ValueError("refiner item does not fit this renderer")   # checked before building it
+    model = FastRefiner(cfg)
+    try:
+        model.load_state_dict(weights)
+    except RuntimeError as exc:
+        raise ValueError(f"refiner item does not match its config: {exc}") from exc
+    model = model.to(device).eval()
+    for p_ in model.parameters():
+        p_.requires_grad_(False)
+    return model.half() if half else model
+
+
 # ── ONNX ──────────────────────────────────────────────────────────────────────
 
 def export_onnx(model: FastRefiner, path: Union[str, Path], size: int = 512, opset: int = 17,

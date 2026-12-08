@@ -37,6 +37,13 @@ def capture_clock_ms() -> int:
     return int(time.perf_counter() * 1000) & _MASK
 
 
+def clock_ms_at(t_perf: float) -> int:
+    """capture_clock_ms() for an earlier time.perf_counter() reading (a
+    frame's arrival), so a code is stamped when its frame came in, not when
+    the capture loop got round to it."""
+    return int(t_perf * 1000) & _MASK
+
+
 def _sd():
     try:
         import sounddevice as sd
@@ -45,35 +52,116 @@ def _sd():
     return sd
 
 
-class CameraReader:
-    """Reads the webcam on its own thread and keeps only the newest frame (BGR)."""
+class FramePacer:
+    """Which of a source's frames to send: every new one, at most `fps` a
+    second.
 
-    def __init__(self, index: int = 0, width: int = 640, height: int = 480):
+    Until 8 Dec 2026 the capture loop polled on a fixed 1/fps tick: a 30 fps
+    camera read at 25 Hz lost every 6th frame, and a tick landing just before
+    a frame arrived lost that frame too. Here a new frame may go up to half a
+    period early, so a source at the cap's own rate keeps every frame and a
+    faster one is thinned evenly. Sources without a frame_id (None) are read
+    once per period."""
+
+    def __init__(self, fps: float) -> None:
+        self.period = 1.0 / max(float(fps), 1.0)
+        self.next_tick: Optional[float] = None
+        self.last_id: Optional[int] = None
+
+    def wait_s(self, frame_id: Optional[int], now: float) -> float:
+        """0.0: read the newest frame now and call taken(); otherwise sleep
+        this long and ask again."""
+        if frame_id is not None and frame_id == self.last_id:
+            return 0.002                            # no new frame yet
+        if self.next_tick is None:
+            self.next_tick = now
+        early = 0.5 * self.period if frame_id is not None else 0.0
+        if now < self.next_tick - early:
+            return min(0.002 if frame_id is not None else self.period, self.next_tick - early - now)
+        return 0.0
+
+    def taken(self, frame_id: Optional[int], now: float) -> None:
+        self.next_tick = max(now, (now if self.next_tick is None else self.next_tick) + self.period)
+        self.last_id = frame_id
+
+
+class CameraReader:
+    """Reads the webcam on its own thread and keeps only the newest frame (BGR).
+
+    Backend (8 Dec 2026, measured on the user's laptop webcam, 640x480): through
+    DirectShow the camera delivered 16.7 fps whatever was asked (fps 30, MJPG);
+    through Media Foundation (MSMF) it delivered 30.1 fps at the same brightness.
+    The sender can only send as many codes as the camera delivers, so DirectShow
+    capped the whole call below 25 fps (and lower in dim light). MSMF with its
+    hardware transforms off also opens faster (0.9 s, against 1.6 s for
+    DirectShow and 2.8 s with the transforms on). "auto" uses MSMF on Windows
+    and falls back to DirectShow when MSMF cannot open the camera or gives no
+    frame. `delivered_fps` measures the rate actually delivered."""
+
+    def __init__(self, index: int = 0, width: int = 640, height: int = 480, fps: float = 30.0,
+                 backend: str = "auto"):
+        import os
+        os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")   # read at the first MSMF open
         import cv2
-        self._cap = cv2.VideoCapture(index, cv2.CAP_DSHOW if _is_windows() else 0)
-        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-        if not self._cap.isOpened():
-            raise RuntimeError(f"cannot open camera {index}")
-        self.name = f"camera {index}"
-        self.frame_id = 0                           # bumps on every new frame
-        self._frame: Optional[np.ndarray] = None
+        if backend not in ("auto", "msmf", "dshow", "any"):
+            raise ValueError(f"unknown camera backend {backend!r}")
+        if not _is_windows():
+            order = [("any", 0)]
+        elif backend == "auto":
+            order = [("msmf", cv2.CAP_MSMF), ("dshow", cv2.CAP_DSHOW)]
+        else:
+            order = [(backend, {"msmf": cv2.CAP_MSMF, "dshow": cv2.CAP_DSHOW, "any": 0}[backend])]
+        self._cap, self.backend, first = None, None, None
+        for name, api in order:
+            cap = cv2.VideoCapture(index, api)
+            if cap.isOpened():
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+                if fps:
+                    cap.set(cv2.CAP_PROP_FPS, fps)
+                ok, frame = cap.read()
+                if ok:
+                    self._cap, self.backend, first = cap, name, frame
+                    break
+            cap.release()
+        if self._cap is None:
+            raise RuntimeError(f"cannot open camera {index} (tried {', '.join(n for n, _ in order)})")
+        self.name = f"camera {index} ({self.backend})"
+        self.frame_id = 1                           # bumps on every new frame
+        self._frame: Optional[np.ndarray] = first
+        self._frame_t = time.perf_counter()         # its arrival (perf_counter)
+        self._times: deque = deque(maxlen=60)       # arrival times, for delivered_fps
         self._lock = threading.Lock()
         self._running = True
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
+    @property
+    def delivered_fps(self) -> float:
+        """Frames per second the camera delivered over its last 60 frames."""
+        with self._lock:
+            t = list(self._times)
+        return (len(t) - 1) / (t[-1] - t[0]) if len(t) >= 2 and t[-1] > t[0] else 0.0
+
     def _loop(self):
         while self._running:
             ok, frame = self._cap.read()
             if ok:
+                t = time.perf_counter()
                 with self._lock:
                     self._frame = frame
+                    self._frame_t = t
                     self.frame_id += 1
+                    self._times.append(t)
 
     def read(self) -> Optional[np.ndarray]:
         with self._lock:
             return None if self._frame is None else self._frame.copy()
+
+    def read_stamped(self) -> tuple[Optional[np.ndarray], float, int]:
+        """The newest frame, its arrival time (time.perf_counter()) and its frame_id."""
+        with self._lock:
+            return (None if self._frame is None else self._frame.copy()), self._frame_t, self.frame_id
 
     def close(self):
         self._running = False
@@ -98,6 +186,7 @@ class VideoFileReader:
         self.frame_id = 0                           # bumps on every new frame
         self._max_side = max_side
         self._frame: Optional[np.ndarray] = None
+        self._frame_t = 0.0
         self._lock = threading.Lock()
         self._running = True
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -115,8 +204,10 @@ class VideoFileReader:
                     time.sleep(0.1)
                     continue
             frame = self._shrink(frame)
+            t = time.perf_counter()
             with self._lock:
                 self._frame = frame
+                self._frame_t = t
                 self.frame_id += 1
             next_tick += period
             delay = next_tick - time.perf_counter()
@@ -136,6 +227,11 @@ class VideoFileReader:
     def read(self) -> Optional[np.ndarray]:
         with self._lock:
             return None if self._frame is None else self._frame.copy()
+
+    def read_stamped(self) -> tuple[Optional[np.ndarray], float, int]:
+        """The newest frame, when it was published (time.perf_counter()) and its frame_id."""
+        with self._lock:
+            return (None if self._frame is None else self._frame.copy()), self._frame_t, self.frame_id
 
     def close(self):
         self._running = False

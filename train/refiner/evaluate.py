@@ -8,6 +8,9 @@ pairs file, which training never draws) and random head poses. Reports, per
 avatar and overall, the student vs the teacher: PSNR, L1, SSIM, and LPIPS
 when its backbone is cached offline. "splat" rows score the splat's own RGB
 (channels 0-2, i.e. no refiner at all) against the teacher as a floor.
+--identity adds ArcFace cosine similarity to the teacher's render (csim; both
+aligned by MediaPipe's five points on the teacher's render): does the student
+keep the person's identity? Needs the buffalo_l model (tools/compare_metrics.py).
 Writes <out>.json and a grid <out>.png (splat | teacher | student | |diff| x4).
 """
 from __future__ import annotations
@@ -47,6 +50,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap.add_argument("--grid-rows", type=int, default=2, help="grid rows per reference")
     ap.add_argument("--out", default="outputs/refiner/eval", help="output path stem (.json/.png added)")
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--identity", action="store_true", help="also ArcFace similarity to the teacher (csim)")
     return ap.parse_args(argv)
 
 
@@ -69,6 +73,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     if lp is not None:
         lp = lp.to(renderer.device)
 
+    ident = None
+    if args.identity:
+        from tools.compare_metrics import ArcFace
+        if ArcFace.available():
+            from semface.tracker.mediapipe_tracker import MediaPipeTracker
+            ident = (ArcFace(), MediaPipeTracker(mode="image", smoothing=False))
+        else:
+            print("identity: the ArcFace model is not cached; skipped")
+
     per_ref, grid = [], {"x": [], "y": [], "p": []}
     for i, entry in enumerate(bank.entries):
         rng = np.random.default_rng([args.seed, i])
@@ -85,6 +98,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                     m.setdefault(f"{tag}_ssim", []).append(float(ssim(img, y)))
                     if lp is not None:
                         m.setdefault(f"{tag}_lpips", []).append(float(lp(img * 2 - 1, y * 2 - 1).mean()))
+                if ident is not None:
+                    for tag, sim in identity_vs_teacher(ident, y, {"student": p, "splat": s}).items():
+                        m.setdefault(f"{tag}_csim", []).append(sim)
             if k < args.grid_rows:
                 grid["x"].append(x[0].cpu())
                 grid["y"].append(y[0].cpu())
@@ -93,10 +109,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         per_ref.append(row)
         print(f"{entry.spec}: student PSNR {row['student_psnr']:.2f} dB, L1 {row['student_l1']:.4f}, "
               f"SSIM {row['student_ssim']:.4f}" + (f", LPIPS {row['student_lpips']:.4f}" if lp is not None else "")
+              + (f", csim {row['student_csim']:.4f}" if "student_csim" in row else "")
               + f"  | splat-only PSNR {row['splat_psnr']:.2f} dB")
+    if ident is not None:
+        ident[1].close()
 
-    keys = [k for k in per_ref[0] if k not in ("ref", "n")]
-    overall = {k: round(float(np.mean([r[k] for r in per_ref])), 4) for k in keys}
+    keys = list(dict.fromkeys(k for r in per_ref for k in r if k not in ("ref", "n")))
+    overall = {k: round(float(np.mean([r[k] for r in per_ref if k in r])), 4) for k in keys}
     out = Path(args.out)
     if not out.is_absolute():
         out = REPO_ROOT / out
@@ -109,6 +128,25 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(f"overall: {overall}")
     print(f"wrote {out.with_suffix('.json')} and {out.with_suffix('.png')}")
     return 0
+
+
+def identity_vs_teacher(ident, teacher: torch.Tensor, tests: dict[str, torch.Tensor]) -> dict[str, float]:
+    """ArcFace cosine of each test image to the teacher's (1, 3, H, W in 0-1),
+    all aligned by the five points MediaPipe finds on the teacher's render
+    (the images are pixel-aligned). Empty when no face is found."""
+    from tools.compare_metrics import five_points
+    net, tracker = ident
+
+    def u8(t: torch.Tensor) -> np.ndarray:
+        return np.ascontiguousarray((t[0].clamp(0, 1).permute(1, 2, 0).cpu().numpy() * 255).round().astype(np.uint8))
+
+    ref = u8(teacher)
+    res = tracker.process(ref, 0)
+    if res.code.no_face:
+        return {}
+    kps = five_points(res.landmarks, ref.shape[1], ref.shape[0])
+    e = net.embed(ref, kps)
+    return {tag: float(e @ net.embed(u8(img), kps)) for tag, img in tests.items()}
 
 
 if __name__ == "__main__":

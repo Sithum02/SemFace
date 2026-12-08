@@ -57,6 +57,26 @@ DEFAULT_OUT = ROOT / "weights" / "arkit_to_flame" / "gagavatar_synth.npz"
 PEIZHI = ROOT / "third_party" / "mediapipe-blendshapes-to-flame" / "mappings"
 
 
+TRACKED = "tracked:"
+
+
+def build_avatar(r, spec: str):
+    """An avatar from an image / clip frame (needs GAGAvatar_track), or from a
+    tracked file ('tracked:<file.pt>', train.refiner.export_tracked: no tracker)."""
+    if spec.startswith(TRACKED):
+        import torch
+        return r.build_from_tracked(torch.load(spec[len(TRACKED):], map_location="cpu", weights_only=False))
+    return r.build([load_ref(spec)])
+
+
+def ref_name(spec: str) -> str:
+    """The name to log and save: a tracked file's own neutral spec, else the path."""
+    if spec.startswith(TRACKED):
+        import torch
+        return str(torch.load(spec[len(TRACKED):], map_location="cpu", weights_only=False).get("spec", spec))
+    return spec
+
+
 def load_ref(spec: str) -> np.ndarray:
     """An image path, or 'video.mp4#N' for frame N of a clip."""
     if "#" in spec and Path(spec.rsplit("#", 1)[0]).is_file():
@@ -133,13 +153,15 @@ def avatar_neutral(r, tracker, avatar) -> NeutralCalibration:
 
 
 def collect_pairs(r, tracker, refs: list[str], seeds: dict, samples: int, rng: np.random.Generator,
-                  pose_range: tuple[float, float, float], id_offset: int = 0) -> dict[str, np.ndarray]:
+                  pose_range: tuple[float, float, float], id_offset: int = 0,
+                  names: dict | None = None) -> dict[str, np.ndarray]:
     X, E, J, Y, ident = [], [], [], [], []
+    names = names or {}
     for k, spec in enumerate(refs):
         try:
-            avatar = r.build([load_ref(spec)])
+            avatar = build_avatar(r, spec)
         except Exception as exc:                       # e.g. no face found by GAGAvatar_track
-            print(f"  skip {spec}: {exc}")
+            print(f"  skip {names.get(spec, spec)}: {exc}")
             continue
         cal = avatar_neutral(r, tracker, avatar)
         t0, kept = time.perf_counter(), 0
@@ -153,7 +175,7 @@ def collect_pairs(r, tracker, refs: list[str], seeds: dict, samples: int, rng: n
             ident.append(id_offset + k)
             kept += 1
             if (n + 1) % 200 == 0:
-                print(f"  identity {id_offset + k} ({Path(spec).name}): {n + 1}/{samples}, "
+                print(f"  identity {id_offset + k} ({Path(names.get(spec, spec)).name}): {n + 1}/{samples}, "
                       f"{(time.perf_counter() - t0) / (n + 1) * 1000:.0f} ms/sample")
         print(f"identity {id_offset + k}: {kept} usable samples")
     return {"blend": np.array(X, np.float32), "expression": np.array(E, np.float32),
@@ -220,22 +242,33 @@ def closed_loop(m: ArkitToFlame, r, tracker, avatars: list, blend: np.ndarray, p
 
 def correct_gains(m: ArkitToFlame, loop: dict, min_corr: float = 0.5, damping: float = 0.5,
                   deadband: tuple[float, float] = (0.85, 1.2),
-                  lo: float = 0.5, hi: float = 3.0) -> tuple[ArkitToFlame, dict]:
+                  lo: float = 0.5, hi: float = 3.0, symmetric: bool = False) -> tuple[ArkitToFlame, dict]:
     """Scale the map's input rows so each well-tracked channel's loop gain
     moves towards 1 (y = x W + b, so scaling row c = scaling input c).
 
     Damped (k = slope^-damping) and only outside the deadband. The mouth
     channels share FLAME directions, so full per-channel steps overshoot and
     oscillate: tried 6 Dec, the jaw went 0.65 -> 1.68 -> 0.67 in two rounds.
-    Channels the loop cannot see reliably (corr < min_corr) are left alone."""
-    W = m.W.copy()
+    Channels the loop cannot see reliably (corr < min_corr) are left alone.
+    symmetric: a Left/Right pair gets one gain, sqrt(kL * kR) (an uncorrected
+    side counts as 1), so a face is not made lopsided by the avatars' own
+    asymmetry (the r1sym map, 7 Dec)."""
     applied = {}
     for name, s in loop.items():
         if s["corr"] < min_corr or s["slope"] <= 0 or deadband[0] <= s["slope"] <= deadband[1]:
             continue
-        k = float(np.clip(s["slope"] ** -damping, lo, hi))
+        applied[name] = float(np.clip(s["slope"] ** -damping, lo, hi))
+    if symmetric:
+        for name in list(applied):
+            for a, b in (("Left", "Right"), ("Right", "Left")):
+                if name.endswith(a) and name[:-len(a)] + b in ARKIT_INDEX:
+                    other = name[:-len(a)] + b
+                    applied[name] = applied[other] = float(np.sqrt(applied[name] * applied.get(other, 1.0)))
+                    break
+    W = m.W.copy()
+    for name, k in applied.items():
         W[ARKIT_INDEX[name], :] *= k
-        applied[name] = round(k, 3)
+    applied = {name: round(k, 3) for name, k in applied.items()}
     out = ArkitToFlame(W, m.b, m.n_exp, use_pose=m.use_pose, head_rotation=m.head_rotation, meta=dict(m.meta))
     total = dict(out.meta.get("input_gain", {}))      # cumulative over rounds, for the record
     for name, k in applied.items():
@@ -258,6 +291,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--refs", nargs="*", default=[], help="reference images, or clip.mp4#frame")
     ap.add_argument("--ref-dir", help="also every .jpg/.png in this folder (many identities, e.g. on the server)")
+    ap.add_argument("--refs-from-tracked", help="also every tracked avatar (*.pt) in this folder "
+                                                "(train.refiner.export_tracked): no tracker needed (Kaggle)")
     ap.add_argument("--codes", nargs="+", required=True, help="real code .npz files (globs ok): seeds + loop check")
     ap.add_argument("--samples", type=int, default=1200, help="renders per identity")
     ap.add_argument("--pose-range", type=float, nargs=3, default=(25.0, 12.0, 6.0), metavar=("YAW", "PITCH", "ROLL"),
@@ -270,6 +305,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--loop", type=int, default=0, help="closed-loop check on this many real frames (GPU)")
     ap.add_argument("--loop-iters", type=int, default=0, help="gain-correction rounds after the check")
     ap.add_argument("--loop-refs", type=int, default=2, help="how many identities the loop check uses")
+    ap.add_argument("--loop-sym", action="store_true", help="one gain per Left/Right pair (as the r1sym map)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default=str(DEFAULT_OUT))
     args = ap.parse_args(argv)
@@ -278,6 +314,9 @@ def main(argv: list[str] | None = None) -> int:
     refs = list(args.refs)
     if args.ref_dir:
         refs += sorted(str(p) for p in Path(args.ref_dir).iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png"))
+    if args.refs_from_tracked:
+        refs += [TRACKED + str(p) for p in sorted(Path(args.refs_from_tracked).glob("*.pt"))]
+    names = {s: ref_name(s) for s in refs}
     k, n = (int(v) for v in args.shard.split("/"))
     code_files = sorted({f for g in args.codes for f in glob.glob(g)})
     rng = np.random.default_rng(args.seed + 1000 * k)
@@ -298,17 +337,18 @@ def main(argv: list[str] | None = None) -> int:
         r = get_renderer("gagavatar", fp16=True)
         r.load()
         tracker = MediaPipeTracker(mode="image", smoothing=False)
-        P = collect_pairs(r, tracker, refs[k::n], seeds, args.samples, rng, tuple(args.pose_range), id_offset=k * 100000)
+        P = collect_pairs(r, tracker, refs[k::n], seeds, args.samples, rng, tuple(args.pose_range),
+                          id_offset=k * 100000, names=names)
         suffix = f"_pairs{'' if n == 1 else f'_{k}of{n}'}.npz"
         pairs_path = out.with_name(out.stem + suffix)
-        np.savez_compressed(pairs_path, **P, refs=np.array(refs[k::n]))
+        np.savez_compressed(pairs_path, **P, refs=np.array([names[s] for s in refs[k::n]]))
         print(f"pairs -> {pairs_path}")
         if args.collect_only:
             tracker.close()
             return 0
 
     m = fit(P, args.ridge, args.holdout, args.seed)
-    m.meta["refs"] = [str(s) for s in refs]
+    m.meta["refs"] = [names[s] for s in refs]
 
     if args.loop:
         if r is None:
@@ -321,7 +361,7 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("the closed loop needs --refs for its avatars")
         avatars = []
         for spec in refs[:args.loop_refs]:
-            av = r.build([load_ref(spec)])
+            av = build_avatar(r, spec)
             avatars.append((av, avatar_neutral(r, tracker, av)))
         # gains are estimated on one set of real frames and reported on another
         b_fit, p_fit = real_codes(code_files, args.loop, np.random.default_rng(args.seed + 7))
@@ -330,7 +370,8 @@ def main(argv: list[str] | None = None) -> int:
         print_loop(report, "closed loop (eval frames), fitted map")
         m.meta["loop_before"] = {k: round(v["slope"], 3) for k, v in report.items()}
         for it in range(args.loop_iters):
-            m, applied = correct_gains(m, closed_loop(m, r, tracker, avatars, b_fit, p_fit))
+            m, applied = correct_gains(m, closed_loop(m, r, tracker, avatars, b_fit, p_fit),
+                                       symmetric=args.loop_sym)
             print(f"round {it + 1}: input gains {applied}")
             report = closed_loop(m, r, tracker, avatars, b_eval, p_eval)
             print_loop(report, f"closed loop (eval frames) after round {it + 1}")

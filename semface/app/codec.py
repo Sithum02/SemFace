@@ -371,12 +371,16 @@ class ReceiverCodec:
     def ready(self) -> bool:
         return self.avatar is not None
 
-    def set_reference(self, frames: list[np.ndarray], tracked: Optional[dict] = None) -> None:
+    def set_reference(self, frames: list[np.ndarray], tracked: Optional[dict] = None,
+                      refiner: Optional[bytes] = None) -> None:
         """Build the avatar from the peer's reference frames (RGB uint8).
 
         With `tracked` (the sender's own GAGAvatar_track result, see
         pack_tracked_avatar) a renderer that can use it builds straight from
-        it, so this machine needs no face tracker (the RTX 4060 kit has none)."""
+        it, so this machine needs no face tracker (the RTX 4060 kit has none).
+        With `refiner` (the sender's personal refiner, fast_refiner.to_bytes)
+        a renderer that can (GAGAvatar) draws this face with it; a bad one is
+        ignored and the shared refiner is used."""
         frames = [np.ascontiguousarray(np.asarray(f)[..., :3], dtype=np.uint8) for f in frames]
         if not frames and tracked is not None:
             frames = [tracked["image"]]
@@ -387,6 +391,11 @@ class ReceiverCodec:
                 avatar = self.renderer.build_from_tracked(tracked)
             else:
                 avatar = self.renderer.build(frames)
+            if refiner is not None and hasattr(self.renderer, "attach_student"):
+                try:
+                    self.renderer.attach_student(avatar, refiner)
+                except ValueError as exc:
+                    log.warning("ignoring the peer's personal refiner: %s", exc)
         self.avatar, self.reference_frames = avatar, frames
         self.reference_bgr = np.ascontiguousarray(frames[0][..., ::-1])
         self._last_key = None                       # draw the new face at once
@@ -660,21 +669,39 @@ def unpack_tracked_avatar(data: bytes) -> dict:
 
 def split_reference_set(items: list[bytes]) -> tuple[list[bytes], Optional[dict]]:
     """A received reference set -> (JPEG frames, tracked avatar or None)."""
-    jpegs, tracked = [], None
+    jpegs, tracked, _ = split_reference_items(items)
+    return jpegs, tracked
+
+
+# A personal refiner (a student fine-tuned on the sender's own face,
+# train/refiner/personalize.py) can ride in the reference set too, as
+# semface.render.fast_refiner.to_bytes(): b"SFRF" | version | .npz (fp16).
+# About 3 MB, once. Receivers that cannot use it ignore it.
+
+def is_refiner_item(data: bytes) -> bool:
+    return bytes(data[:4]) == b"SFRF"
+
+
+def split_reference_items(items: list[bytes]) -> tuple[list[bytes], Optional[dict], Optional[bytes]]:
+    """A received reference set -> (JPEG frames, tracked avatar or None,
+    personal refiner bytes or None; checked when it is loaded)."""
+    jpegs, tracked, refiner = [], None, None
     for item in items:
         if is_tracked_item(item):
             try:
                 tracked = unpack_tracked_avatar(item)
             except ValueError as exc:
                 log.warning("ignoring the tracked avatar: %s", exc)
+        elif is_refiner_item(item):
+            refiner = bytes(item)
         else:
             jpegs.append(item)
-    return jpegs, tracked
+    return jpegs, tracked, refiner
 
 
 __all__ = [
     "normalize_tracked", "load_tracked_avatar", "pack_tracked_avatar", "unpack_tracked_avatar",
-    "is_tracked_item", "split_reference_set", "TRACKED_MAGIC",
+    "is_tracked_item", "split_reference_set", "split_reference_items", "is_refiner_item", "TRACKED_MAGIC",
     "SenderCodec", "ReceiverCodec", "MouthTrack", "merge_mouth", "to_display_bgr",
     "make_renderer", "make_tracker", "encode_packet", "decode_packet", "decode_mouth",
     "PACKET_MAGIC", "BUNDLE_MAGIC", "RBUNDLE_MAGIC", "RENDERERS", "TRACKERS", "FLAG_NO_FACE", "FLAG_KEYFRAME",

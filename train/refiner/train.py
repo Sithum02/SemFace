@@ -48,13 +48,15 @@ from train.refiner.losses import DistillLoss, psnr  # noqa: E402
 
 CSV_FIELDS = ["step", "time_s", "lr", "loss", "l1", "ssim", "grad", "lpips", "psnr_batch",
               "data_ms", "train_ms", "vram_peak_mb", "skipped", "bad_samples",
-              "val_psnr", "val_l1", "val_psnr_unseen", "val_l1_unseen"]
+              "val_psnr", "val_l1", "val_psnr_unseen", "val_l1_unseen", "id"]
 
 
 def public_refs(specs: list[str]) -> list[str]:
     """Reference names safe to store in a checkpoint that may leave the
     laptop: the user's own clip is named, not pointed to."""
-    return ["user clip (local only)" if "06.12.2026" in s else Path(s.split("#")[0]).name for s in specs]
+    neutral = ("hdtf/", "ffhq/", "liveportrait/", "fomm/", "extra_refs/")   # export_tracked names, no path
+    return ["user clip (local only)" if "06.12.2026" in s else s if s.startswith(neutral)
+            else Path(s.split("#")[0]).name for s in specs]
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -65,14 +67,21 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                         "whichever exist)")
     g.add_argument("--ref-dir", default=None, help="add every image under this folder (e.g. HDTF frames)")
     g.add_argument("--max-refs", type=int, default=0, help="random subset of --ref-dir (0 = all)")
-    g.add_argument("--refs-from-tracked", default=None,
-                   help="also use every tracking result (*.pt) in this folder; needs neither the images "
+    g.add_argument("--refs-from-tracked", nargs="+", default=None,
+                   help="also use every tracking result (*.pt) in these folders; needs neither the images "
                         "nor the tracker (Kaggle). Pass a bare --refs to drop the laptop defaults")
+    g.add_argument("--bank-size", type=int, default=0,
+                   help="hold at most this many training avatars at a time (0 = all); the rest wait for "
+                        "--rotate-every (thousands of FFHQ photos)")
+    g.add_argument("--rotate-every", type=int, default=200, help="steps between bank rotations (--bank-size)")
+    g.add_argument("--rotate-n", type=int, default=8, help="avatars swapped per rotation (--bank-size)")
     g.add_argument("--pairs", default=str(PAIRS_DEFAULT), help="FLAME code pairs from tools/fit_map_synth.py")
     g.add_argument("--codes", nargs="*", default=None,
                    help="real code .npz files (globs ok), mapped to FLAME by the default map, added to the pairs")
     g.add_argument("--holdout-refs", nargs="*", default=None,
                    help="identities used only for validation (never trained on)")
+    g.add_argument("--holdout-from-tracked", default=None,
+                   help="also hold out every tracking result (*.pt) in this folder (export_tracked output)")
     g.add_argument("--val-holdout", type=int, default=4, help="validation samples per held-out identity set")
     g.add_argument("--tracked-dir", default=str(TRACKED_DIR), help="per-reference tracking cache")
     g.add_argument("--gs-device", choices=("cuda", "cpu"), default="cuda",
@@ -102,6 +111,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     g.add_argument("--w-ssim", type=float, default=0.2)
     g.add_argument("--w-grad", type=float, default=0.5)
     g.add_argument("--w-lpips", type=float, default=0.1)
+    g.add_argument("--w-id", type=float, default=0.0,
+                   help="identity loss weight: 1 - ArcFace cosine to the teacher (train/refiner/identity.py)")
+    g.add_argument("--id-model", default=None, help="ArcFace ONNX (default ~/.insightface/models/buffalo_l/w600k_r50.onnx)")
     g.add_argument("--perceptual", choices=("auto", "none", "lpips-vgg", "lpips-alex"), default="auto",
                    help="auto = LPIPS if its backbone is cached offline, else none")
     g = ap.add_argument_group("run")
@@ -111,6 +123,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     g.add_argument("--onnx", action="store_true", help="also export <out>.onnx (opset 17) at the end")
     g.add_argument("--resume", nargs="?", const="auto", default=None,
                    help="continue from <run-dir>/ckpt_last.pt (or the given checkpoint)")
+    g.add_argument("--init", default=None,
+                   help="start from these weights only (training checkpoint or inference .pt): a fine-tune with "
+                        "a fresh optimizer and schedule (--lr, --steps); ignored when --resume finds a checkpoint")
     g.add_argument("--max-hours", type=float, default=0.0, help="stop cleanly after this long (0 = no limit)")
     g.add_argument("--ckpt-every", type=int, default=500)
     g.add_argument("--export-minutes", type=float, default=0.0,
@@ -222,16 +237,21 @@ def main(argv: Optional[list[str]] = None) -> int:
                                                  keep_tracker=True))
     renderer.load()
     refs = expand_refs(args.refs, args.ref_dir, args.max_refs, args.seed,
-                       _abs(args.refs_from_tracked) if args.refs_from_tracked else None)
-    print(f"building {len(refs)} avatars")
+                       [_abs(f) for f in args.refs_from_tracked] if args.refs_from_tracked else None)
+    rotating = 0 < args.bank_size < len(refs)
+    print(f"building {min(len(refs), args.bank_size) if rotating else len(refs)} avatars"
+          + (f" of {len(refs)} (rotating {args.rotate_n} every {args.rotate_every} steps)" if rotating else ""))
     bank = AvatarBank(renderer, refs, tracked_dir=_abs(args.tracked_dir),
-                      gs_device="cpu" if args.gs_device == "cpu" else None)
+                      gs_device="cpu" if args.gs_device == "cpu" else None,
+                      capacity=args.bank_size if rotating else 0, seed=args.seed)
     holdout = None
-    if args.holdout_refs:
-        print(f"building {len(args.holdout_refs)} held-out avatars (validation only)")
-        holdout = AvatarBank(renderer, expand_refs(args.holdout_refs), tracked_dir=_abs(args.tracked_dir))
+    if args.holdout_refs or args.holdout_from_tracked:
+        held = expand_refs(args.holdout_refs or [], None, 0, 0,
+                           _abs(args.holdout_from_tracked) if args.holdout_from_tracked else None)
+        print(f"building {len(held)} held-out avatars (validation only)")
+        holdout = AvatarBank(renderer, held, tracked_dir=_abs(args.tracked_dir))
     renderer._tracker = None                       # the tracker is only needed for new references
-    if not args.keep_build_modules:
+    if not args.keep_build_modules and not bank.pool:   # rotating builds avatars all along
         free_build_modules(renderer)
     extra = None
     if args.codes:
@@ -270,10 +290,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: lr_lambda(s, args.steps, warmup, args.min_lr_frac))
     scaler = torch.amp.GradScaler("cuda")
-    crit = DistillLoss(args.w_l1, args.w_ssim, args.w_grad, args.w_lpips, args.perceptual).to(device)
+    crit = DistillLoss(args.w_l1, args.w_ssim, args.w_grad, args.w_lpips, args.perceptual,
+                       w_id=args.w_id, id_model=args.id_model).to(device)
     print(f"student {args.preset}: {count_params(student) / 1e6:.3f} M params, config {cfg.to_dict()}")
     print(f"loss: l1 {args.w_l1} + ssim {args.w_ssim} + grad {args.w_grad} + perceptual "
-          f"{crit.perceptual}{f' x {args.w_lpips}' if crit.lpips is not None else ''}")
+          f"{crit.perceptual}{f' x {args.w_lpips}' if crit.lpips is not None else ''}"
+          + (f" + identity x {args.w_id}" if crit.identity is not None else ""))
 
     step = 0
     if args.resume:
@@ -292,6 +314,16 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(f"resumed from {rp} at step {step}")
         else:
             print(f"no checkpoint at {rp}; starting fresh")
+    if args.init and step == 0:
+        ck = torch.load(_abs(args.init), map_location="cpu", weights_only=False)
+        if FastRefinerConfig(**ck["config"]) != cfg:
+            raise SystemExit(f"{args.init} has a different architecture: {ck['config']}")
+        # a training checkpoint's EMA weights are what was exported; an inference .pt holds only those
+        weights = ck.get("ema") or ck["model"]
+        student.load_state_dict(weights)
+        if ema is not None:
+            ema.load_state_dict(weights)
+        print(f"initialised from {args.init} ({'EMA' if ck.get('ema') else 'model'} weights; fresh optimizer)")
 
     def checkpoint() -> None:
         save_atomic({"format": "semface-fast-refiner-train-v1", "config": cfg.to_dict(), "step": step,
@@ -328,7 +360,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     t_export = time.time()
     meta_base = {"preset": args.preset, "ema": ema is not None, "refs": public_refs([e.spec for e in bank.entries]),
                  "holdout_refs": public_refs([e.spec for e in holdout.entries]) if holdout else [],
-                 "perceptual": crit.perceptual}
+                 "perceptual": crit.perceptual, **({"w_id": args.w_id} if args.w_id > 0 else {})}
     while step < args.steps:
         if stop["flag"]:
             reason = "interrupted"
@@ -338,6 +370,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             break
         rng = np.random.default_rng([args.seed, step])
         t0 = time.perf_counter()
+        if bank.pool and step % args.rotate_every == 0 and step > 0:
+            bank.rotate(np.random.default_rng([args.seed, step, 1]), args.rotate_n)
         x, y = stream.next(args.batch, rng)
         torch.cuda.synchronize()
         t1 = time.perf_counter()
@@ -378,9 +412,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             row.update({k: round(float(np.mean(v)), 5) for k, v in acc.items()})
             row.update(skipped=n_skipped, bad_samples=sum(source.n_bad.values()))
             print(f"step {step:6d}  loss {row.get('loss', float('nan')):.4f}  l1 {row.get('l1', float('nan')):.4f}  "
+                  + (f"id {row['id']:.4f}  " if "id" in row else "") +
                   f"psnr {row.get('psnr_batch', float('nan')):.2f} dB  lr {row['lr']}  data {row['data_ms']:.0f} ms  "
                   f"train {row['train_ms']:.0f} ms  vram {row['vram_peak_mb']} MB  "
-                  f"skipped {n_skipped}  bad samples {source.n_bad}", flush=True)
+                  f"skipped {n_skipped}  bad samples {source.n_bad}"
+                  + (f"  avatars seen {len(bank.seen)}" if bank.pool else ""), flush=True)
             acc, t_data, t_train, n_acc = {}, 0.0, 0.0, 0
         export_due = args.export_minutes > 0 and time.time() - t_export >= args.export_minutes * 60
         if step % args.sample_every == 0 or step == args.steps or export_due:
@@ -424,7 +460,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                "wall_s": round(time.time() - t_start, 1), "val_psnr": vp, "val_l1": vl, "val": val["scores"],
                "val_history": val_hist, "vram_peak_mb": round(torch.cuda.max_memory_allocated() / 2**20),
                "params": count_params(final), "config": cfg.to_dict(), "out": str(out_path),
-               "onnx": str(onnx_path) if onnx_path else None, "n_avatars": len(bank), "refs": meta["refs"],
+               "onnx": str(onnx_path) if onnx_path else None, "n_avatars": len(bank.seen) if bank.pool else len(bank), "refs": meta["refs"],
                "skipped_refs": bank.skipped, "args": vars(args)}
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
     print(f"{reason} at step {step}: val PSNR {vp:.2f} dB, L1 {vl:.4f}; wrote {out_path}"

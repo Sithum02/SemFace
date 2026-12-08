@@ -294,6 +294,39 @@ Measured between two headless clients on one laptop, 25 codes/s from `d11_512.y4
 - Coding costs ~0.2 ms per 3-code bundle each way in pure Python, so latency does not change.
 - Offline, on held-out codes, 'R' needs 185 bits per code at N=3 against 323 for 'Q' (161 against 273 at N=5); `tools/fit_motion_tables.py` prints the table. Live d11 codes cost a little more than offline, because the app calibrates on one reference frame.
 
+## Frame rate: where it is lost (measured 8 Dec 2026, RTX 2050 laptop)
+
+- **The camera was the cap.** Through DirectShow, the backend used until 8 Dec, the laptop webcam delivered **16.7 fps** at 640×480, whatever was asked (fps 30, MJPG). In dim light it delivers less, and the user's evening recording is 10 fps. Through Media Foundation it delivers **30.1 fps** at the same brightness. Codes can only be sent as fast as the camera delivers, so this capped the whole call.
+  - `CameraReader` now uses MSMF first (hardware transforms off: it opens in 0.9 s, against 2.8 s with them on and 1.6 s for DirectShow) and falls back to DirectShow. It asks for 30 fps.
+  - Flags: `--camera-backend auto|msmf|dshow`, `--camera-fps`. The camera's delivered fps is in the HUD ("camera N fps") and in the headless JSON (`camera_fps`).
+- **The renderer keeps up.** One process doing a real call's work (tracking its own 25 fps clip, sending, drawing the peer with GAGAvatar + the student, self-preview on) draws the peer at **25.0 fps**: render 30 ms p50 / 32 ms p95, 0 skipped, latency 121–132 ms (`outputs/app_smoke/fps_call_*`). The self-preview does not slow it.
+- **Videos are not the call.** Until 8 Dec, `tools/demo_video.py` rendered with the teacher (~83 ms, "12 fps" on the frame). It now uses the student by default, like the call (`--refiner teacher` for the old behaviour).
+- **Other GPU jobs** on the same laptop (training, evaluation) slow the render several-fold. Keep the GPU free during calls.
+- **Capture pacing** (fixed 8 Dec, evening). The capture loop polled the camera on a fixed 1/`--fps` tick. Simulated against a 30 fps camera (`tests/test_app_frame_pacer.py` has the new behaviour), that sent **25/s with uneven gaps** at the old default `--fps 25`, and only **21.7/s at `--fps 30`**: a tick just before a frame arrives misses it. `FramePacer` now sends every new frame, at most `--fps` a second (a frame may go half a period early). Each code is stamped with its frame's arrival time, not the moment the loop read it. **`--fps` now defaults to 30.**
+- **Receiver frame on a free RTX 2050** (student "base", 8 Dec; `semface/render/gagavatar.py`):
+
+  | stage | before | now |
+  |---|---|---|
+  | FLAME + camera | ~3 ms | 2.5 ms |
+  | Gaussian splat | ~12 ms | 7.9 ms |
+  | student refiner | 8.5 ms | 8.5 ms |
+  | copy to host | 0.4–1.1 ms | 0.4 ms |
+  | **frame** | **24.6 ms** | **~20 ms** |
+
+  - **Never-drawn Gaussians are dropped at build time** (`prune_invisible`, on by default). The rasterizer skips any Gaussian whose alpha is below 1/255, and alpha never exceeds opacity. So the 45–55 % of GAGAvatar's 180,255 Gaussians with opacity < 1/255 never touch a pixel. Frames are bit-identical (150 frames × 3 faces, max difference 0).
+  - The head-rotation camera is built on the CPU. On the GPU it was ~20 tiny kernels for one 3×3. Frames differ by at most 1 level in 0.5 % of pixels (71 dB).
+  - The student alone is 7.9 ms (base) / 8.4 ms (base5) on a free 2050. The older "15.4 ms" was measured with another job on the GPU. channels_last is slower (8.7 ms); a CUDA graph saves 0.3 ms.
+  - In the one-process call load above (25 fps clips): render **24.2 ms p50 / 26.7 p95**, against 30 / 32 before.
+  - **At 30 fps** (both sides fed 30 fps clips, `outputs/app_smoke/fps_call_30`): the 2050 draws the peer at **29.95 fps** from 30.0 codes/s. Render is 24.2 ms p50 / 26.2 p95, latency p50 124 ms, 5 codes skipped in the window. Payload goes from 4.57 kbps at 25 codes/s to **5.68 kbps** at 30 (on-wire estimate 10.5 → 13.2). `--fps 25` keeps the lower rate.
+
+## Personal refiner (`--my-refiner`)
+
+A student fine-tuned on your own face draws you much closer to GAGAvatar's full-quality refiner. Trial on an unseen face: 26.1 → 31.5 dB, ArcFace 0.85 → 0.92 (`train/refiner/README.md`, "Personal refiner").
+- Make it once with `python -m train.refiner.personalize --reference me.jpg --name me` (~5 min on the RTX 2050).
+- Then call with `--avatar weights\personal\me\avatar.pt --my-refiner weights\personal\me\refiner.pt`.
+- It is sent once with your reference set (~3 MB) and used for your face by every peer running GAGAvatar.
+- The log says "avatar ready … with their personal refiner".
+
 ## Headless runs and measurements
 
 `--headless` runs the real app without any window, for tests, measurements or an unattended receiver. It needs `--reference`, `--reference-from-video` or `--avatar`.

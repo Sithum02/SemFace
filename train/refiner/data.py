@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, Optional, Sequence
+from typing import Callable, Iterable, Optional, Sequence, Union
 
 import numpy as np
 import torch
@@ -56,6 +56,8 @@ def _split_frame_spec(spec: str) -> tuple[str, Optional[int]]:
 
 
 def reference_exists(spec: str) -> bool:
+    if spec.startswith(TRACKED_PREFIX):
+        return Path(spec[len(TRACKED_PREFIX):]).is_file()
     return Path(_split_frame_spec(spec)[0]).is_file()
 
 
@@ -82,13 +84,14 @@ TRACKED_PREFIX = "tracked:"
 
 
 def expand_refs(refs: Optional[Sequence[str]], ref_dir: Optional[str] = None,
-                max_refs: int = 0, seed: int = 0, tracked_from: Optional[str] = None) -> list[str]:
+                max_refs: int = 0, seed: int = 0,
+                tracked_from: Optional[Union[str, Path, Sequence[Union[str, Path]]]] = None) -> list[str]:
     """--refs plus every image under --ref-dir (recursive), missing files
     dropped with a warning. max_refs > 0 keeps a seeded random subset of the
     directory images (the explicit --refs are always kept).
 
-    tracked_from: also use every tracking result (*.pt) in that folder as a
-    reference ("tracked:<file>"), without the original image or the tracker.
+    tracked_from: also use every tracking result (*.pt) in that folder (or
+    folders) as a reference ("tracked:<file>"), without the original image or the tracker.
     That is how Kaggle runs: track on the server, upload the folder."""
     out: list[str] = []
     for spec in refs if refs is not None else DEFAULT_REFS:
@@ -103,7 +106,9 @@ def expand_refs(refs: Optional[Sequence[str]], ref_dir: Optional[str] = None,
             files = [files[i] for i in sorted(idx)]
         out.extend(files)
     if tracked_from:
-        out.extend(TRACKED_PREFIX + str(p) for p in sorted(Path(tracked_from).glob("*.pt")))
+        folders = [tracked_from] if isinstance(tracked_from, (str, Path)) else list(tracked_from)
+        for folder in folders:
+            out.extend(TRACKED_PREFIX + str(p) for p in sorted(Path(folder).glob("*.pt")))
     return list(dict.fromkeys(out))                       # de-duplicate, keep order
 
 
@@ -208,40 +213,82 @@ class AvatarBank:
     ``tracked_dir`` (one small file each, image stored as uint8). Avatars the
     app or tools already tracked are read from the shared cache
     (outputs/cache/gagavatar_track.pt) without writing to it, since other
-    processes use that file. Each avatar's Gaussians take about 31 MB; with
+    processes use that file. Each avatar's Gaussians take about 15 MB (31 MB
+    before the renderer dropped the never-drawn ones); with
     ``gs_device="cpu"`` they stay in host memory and are copied per sample
-    (for hundreds of references on a small GPU)."""
+    (for hundreds of references on a small GPU).
+
+    ``capacity`` > 0 with more references than that (thousands of FFHQ
+    photos): only ``capacity`` avatars are held at a time, a seeded random
+    subset, and ``rotate`` swaps some for references from the rest. Rotating
+    needs the renderer's build modules (DINOv2) on the GPU."""
 
     def __init__(self, renderer, specs: Iterable[str], tracked_dir: Path = TRACKED_DIR,
                  shared_cache: Optional[Path] = SHARED_TRACK_CACHE, gs_device: Optional[str] = None,
-                 echo: Callable[[str], None] = print) -> None:
+                 echo: Callable[[str], None] = print, capacity: int = 0, seed: int = 0) -> None:
         self.renderer = renderer
         self.tracked_dir = Path(tracked_dir)
         self.shared_cache = shared_cache
         self._shared: Optional[dict] = None
         self.gs_device = gs_device
+        self.echo = echo
         self.entries: list[BankEntry] = []
         self.skipped: list[str] = []
-        for spec in specs:
-            try:
-                if spec.startswith(TRACKED_PREFIX):
-                    path = spec[len(TRACKED_PREFIX):]
-                    tracked, how = torch.load(path, map_location="cpu", weights_only=False), "tracked file"
-                    spec = str(tracked.get("spec", path))
-                else:
-                    tracked, how = self._tracked(load_reference(spec), spec)
-                avatar = renderer.build_from_tracked(tracked)
-            except (ValueError, RuntimeError) as exc:
-                echo(f"  skip {spec}: {exc}")
-                self.skipped.append(spec)
-                continue
-            if gs_device is not None:
-                avatar.state["gs"] = {k: _to(v, gs_device) for k, v in avatar.state["gs"].items()}
-            self.entries.append(BankEntry(spec, avatar))
-            echo(f"  avatar {len(self.entries) - 1}: {spec} ({how}, {avatar.meta['n_gaussians']} Gaussians)")
+        self.pool: list[str] = []                 # references waiting for a rotation
+        self.seen: set[str] = set()               # every reference built so far
+        specs = list(specs)
+        if capacity and len(specs) > capacity:
+            order = np.random.default_rng(seed).permutation(len(specs))
+            specs = [specs[i] for i in order]
+        for i, spec in enumerate(specs):
+            if capacity and len(self.entries) >= capacity:
+                self.pool = specs[i:]
+                break
+            entry = self._build(spec)
+            if entry is not None:
+                self.entries.append(entry)
+                echo(f"  avatar {len(self.entries) - 1}: {entry.spec} ({entry.avatar.meta['how']}, "
+                     f"{entry.avatar.meta['n_gaussians']} Gaussians)")
         self._shared = None                                # free the shared cache's host memory
         if not self.entries:
             raise RuntimeError("no usable reference: every image failed to track")
+        if self.pool:
+            echo(f"  {len(self.entries)} avatars held, {len(self.pool)} more for rotation")
+
+    def _build(self, spec: str) -> Optional[BankEntry]:
+        try:
+            if spec.startswith(TRACKED_PREFIX):
+                path = spec[len(TRACKED_PREFIX):]
+                tracked, how = torch.load(path, map_location="cpu", weights_only=False), "tracked file"
+                name = str(tracked.get("spec", path))
+            else:
+                (tracked, how), name = self._tracked(load_reference(spec), spec), spec
+            avatar = self.renderer.build_from_tracked(tracked)
+        except (ValueError, RuntimeError) as exc:
+            self.echo(f"  skip {spec}: {exc}")
+            self.skipped.append(spec)
+            return None
+        avatar.meta["how"] = how
+        avatar.meta["source_spec"] = spec
+        if self.gs_device is not None:
+            avatar.state["gs"] = {k: _to(v, self.gs_device) for k, v in avatar.state["gs"].items()}
+        self.seen.add(spec)
+        return BankEntry(name, avatar)
+
+    def rotate(self, rng: np.random.Generator, n: int) -> int:
+        """Swap up to n held avatars for references from the pool (the swapped
+        out ones go back to it). Returns how many were swapped."""
+        done = 0
+        for _ in range(min(n, len(self.pool))):
+            spec = self.pool.pop(int(rng.integers(len(self.pool))))
+            entry = self._build(spec)
+            if entry is None:
+                continue
+            i = int(rng.integers(len(self.entries)))
+            self.pool.append(self.entries[i].avatar.meta.get("source_spec", self.entries[i].spec))
+            self.entries[i] = entry
+            done += 1
+        return done
 
     def __len__(self) -> int:
         return len(self.entries)

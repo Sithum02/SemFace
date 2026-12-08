@@ -66,6 +66,11 @@ class GAGAvatarConfig:
     # Replay the student refiner as a CUDA graph (removes per-kernel launch
     # overhead; the splat cannot be captured, its buffers vary per frame).
     refiner_cuda_graph: bool = False
+    # Drop the avatar's Gaussians that can never reach a pixel (opacity below
+    # the rasterizer's 1/255 alpha cut-off) once, at build time. Exact: the
+    # image does not change. 50-59 % of GAGAvatar's ~180k Gaussians; the
+    # splat goes from 15.8 to 11.5 ms on the RTX 2050 (8 Dec 2026).
+    prune_invisible: bool = True
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -246,15 +251,19 @@ class GAGAvatarRenderer:
         gs = model._gs_params
         del model._gs_params                         # keep per-avatar, not on the model
         ref = (image.clamp(0, 1).permute(1, 2, 0).numpy() * 255).round().astype(np.uint8)
+        gs = {k: v[:1].contiguous() for k, v in gs.items()}
+        n_total = int(gs["xyz"].shape[1])
+        if self.cfg.prune_invisible:
+            gs = prune_invisible(gs)
         state = {
-            "gs": {k: v[:1].contiguous() for k, v in gs.items()},
+            "gs": gs,
             "shape": shape.to(self.device),
             "base_transform": transform[None].to(self.device),
             "upper": None, "last": None,
         }
         n_gs = int(gs["xyz"].shape[1])
         return Avatar(self.name, self.size, ref, state, time.perf_counter() - t0,
-                      meta={"n_gaussians": n_gs, "pytorch3d": self.p3d_mode})
+                      meta={"n_gaussians": n_gs, "n_gaussians_total": n_total, "pytorch3d": self.p3d_mode})
 
     # ── render ───────────────────────────────────────────────────────────────
 
@@ -273,7 +282,7 @@ class GAGAvatarRenderer:
     def render_flame_tensor(self, avatar: Avatar, flame_params: Mapping[str, Any]):
         """-> float tensor 3x512x512 in 0..1 on the GPU (no host copy)."""
         raw = self.render_features(avatar, flame_params)
-        return self.refine(raw).float().clamp(0, 1)[0]
+        return self.refine(raw, avatar.state.get("student")).float().clamp(0, 1)[0]
 
     def render_features(self, avatar: Avatar, flame_params: Mapping[str, Any]):
         """FLAME + Gaussian splat -> the refiner's input: float32
@@ -289,7 +298,13 @@ class GAGAvatarRenderer:
             exp = torch.from_numpy(p["expression"])[None].to(dev)
             jaw = torch.from_numpy(p["jaw_pose"])[None].to(dev)
             eye = torch.from_numpy(p["eye_pose"])[None].to(dev)
-            rot = torch.from_numpy(head_rotation(p))[None].to(dev)
+            # The head rotation goes into the camera. Its 3x3 is built on the CPU:
+            # on the GPU, axis-angle -> matrix -> inverse of one 3x3 was ~20 tiny
+            # kernels and cost ~5 ms a frame on the RTX 2050 (sinc 3.4 ms,
+            # inverse 1.4 ms; profiled 8 Dec 2026). Only the 3x4 is copied over.
+            rot = torch.from_numpy(np.ascontiguousarray(head_rotation(p), np.float32))[None]
+            cam = st["base_transform"].clone()
+            cam[:, :3, :3] = self._emoca_to_p3d(rot)[:, :3, :3].to(dev)
             # global rotation stays 0 in FLAME; it goes into the camera instead
             pose = torch.cat([torch.zeros_like(jaw), jaw], dim=-1)
             pts = self.flame(shape_params=st["shape"], pose_params=pose,
@@ -299,8 +314,6 @@ class GAGAvatarRenderer:
                 fh = pts[:, self._forehead]
                 st["upper"] = fh if st["upper"] is None else a * st["upper"] + (1 - a) * fh
                 pts[:, self._forehead] = st["upper"]
-            cam = st["base_transform"].clone()
-            cam[:, :3, :3] = self._emoca_to_p3d(rot)[:, :3, :3]
             gs = dict(st["gs"])
             # One xyz buffer per avatar, overwritten in place each frame, instead
             # of cloning all ~180k positions; the plane Gaussians never move.
@@ -313,13 +326,33 @@ class GAGAvatarRenderer:
             return self._render_gaussian(gs_params=gs, cam_matrix=cam,
                                          cam_params=self.model.cam_params)["images"]
 
-    def refine(self, raw):
+    def attach_student(self, avatar: Avatar, student) -> None:
+        """Render this avatar with its own refiner: a personal student
+        fine-tuned on this face (train/refiner/personalize.py), as a
+        FastRefiner, an inference checkpoint path, or fast_refiner.to_bytes()
+        bytes (what a peer sends). None detaches it."""
+        self.load()
+        if student is not None and not isinstance(student, self.torch.nn.Module):
+            from . import fast_refiner as FR
+            if isinstance(student, (bytes, bytearray, memoryview)):
+                student = FR.from_bytes(bytes(student), device=self.device, half=True)
+            else:
+                student = FR.load_student(student, device=self.device, half=True)
+        elif student is not None:
+            student = student.to(self.device).half().eval()
+        avatar.state["student"] = student
+        avatar.meta["personal_refiner"] = student is not None
+
+    def refine(self, raw, student=None):
         """Feature image (B, 32, 512, 512) -> RGB (B, 3, 512, 512), about 0..1
-        (not clamped). The distilled student when one is loaded, else
-        GAGAvatar's StyleUNet (fp16 autocast if cfg.fp16)."""
+        (not clamped). `student` (an avatar's personal refiner) when given,
+        else the distilled student when one is loaded, else GAGAvatar's
+        StyleUNet (fp16 autocast if cfg.fp16)."""
         self.load()
         torch = self.torch
         with torch.no_grad():
+            if student is not None:
+                return student(raw.half())
             if self.student is not None:
                 if self.cfg.refiner_cuda_graph and raw.shape[0] == 1:
                     return self._refine_graph(raw)
@@ -384,6 +417,25 @@ class GAGAvatarRenderer:
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
+
+# diff-gaussian-rasterization-32d, forward.cu: alpha = min(0.99, opacity * exp(power))
+# with power <= 0, and a Gaussian is skipped wherever alpha < 1/255. So one
+# whose opacity is below 1/255 never adds to any pixel, from any view.
+ALPHA_SKIP = 1.0 / 255.0
+
+
+def prune_invisible(gs: dict, keep_first: int = N_FLAME_VERTS) -> dict:
+    """The avatar's Gaussians without the ones that can never be drawn
+    (opacity < ALPHA_SKIP). The first `keep_first` (the FLAME vertices, whose
+    positions render_features overwrites by index each frame) are always kept,
+    and the order is unchanged, so the rendered image is identical."""
+    keep = gs["opacities"][0, :, 0] >= ALPHA_SKIP
+    keep[:keep_first] = True
+    if bool(keep.all()):
+        return gs
+    idx = keep.nonzero().flatten()
+    return {k: v[:, idx].contiguous() for k, v in gs.items()}
+
 
 def track_cache_key(rgb: np.ndarray) -> str:
     """Key of a reference image in the tracking cache (outputs/cache). Shared

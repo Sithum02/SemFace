@@ -59,6 +59,7 @@ from semface.code.sequence import CodeArrays, load_npz  # noqa: E402
 from semface.code.semantic_code import SemanticCode  # noqa: E402
 
 PANEL = 512
+STUDENT_DEFAULT = ROOT / "weights" / "refiner" / "student_base.pt"   # what the live call renders with
 HEADER = 64
 
 
@@ -311,6 +312,8 @@ def render_all(args: argparse.Namespace, received: list[SemanticCode], ref: np.n
         m = Path(args.map) if args.map else default_map()
         if m:
             kw["arkit_map"] = m
+        if args.refiner and args.refiner != "teacher":
+            kw["refiner_ckpt"] = Path(args.refiner)
     renderer = get_renderer(args.renderer, **kw)
     t0 = time.perf_counter()
     avatar = renderer.build([ref])
@@ -474,6 +477,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ref-quality", type=int, default=None, help="default: JPEG 90, AVIF 80")
     ap.add_argument("--renderer", default="gagavatar", choices=["gagavatar", "stub"])
     ap.add_argument("--fp32", action="store_true", help="refiner in fp32 (default fp16)")
+    ap.add_argument("--refiner", default=str(STUDENT_DEFAULT) if STUDENT_DEFAULT.is_file() else "teacher",
+                    help="the refiner: a distilled student .pt, or 'teacher' for GAGAvatar's own StyleUNet "
+                         "(~80 ms/frame on the RTX 2050). Default: the student the live call uses, so the "
+                         "video's fps label is the call's")
     ap.add_argument("--map", default=None, help="ARKit->FLAME map (default: our fitted map, else PeizhiYan's)")
     ap.add_argument("--no-calib", action="store_true", help="send absolute blendshapes (no neutral calibration)")
     ap.add_argument("--blend-bits", type=int, default=8)
@@ -682,7 +689,7 @@ def main(argv: list[str] | None = None) -> int:
     t = np.array(times[5:] if len(times) > 10 else times)
     summary = {
         "video": args.video, "codes": str(npz), "reference": args.ref or f"frame {ref_index}",
-        "frames": n, "rendered_frames": n_show, "fps": arr.fps, "renderer": args.renderer, "fp16": not args.fp32,
+        "frames": n, "rendered_frames": n_show, "fps": arr.fps, "renderer": args.renderer, "refiner": args.refiner, "fp16": not args.fp32,
         "gpu": gpu, "arkit_map": r["mapping_source"],
         "kbps_arithmetic": kbps, "kbps_raw_packets": raw_kbps, "kbps_entropy_estimate": rep["entropy_kbps"],
         "reference_jpeg_kb": round(ref_kb, 1), "reference_format": args.ref_format, "build_s": round(r["build_s"], 2),

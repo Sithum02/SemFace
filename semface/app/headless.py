@@ -231,6 +231,9 @@ class HeadlessRunner:
                and self.app.sender.calibration is not None,
                "self_preview": bool(self.app.self_preview),
                "self_preview_fps_cap": a.self_preview_fps,
+               "camera": getattr(self.app.source, "name", None) if not a.video else None,
+               "camera_fps": round(self.app.source.delivered_fps, 1)
+               if hasattr(self.app.source, "delivered_fps") else None,
                "peers": {}}
         if self.saver is not None:
             out["frames_out"] = os.path.abspath(self.saver.dir)

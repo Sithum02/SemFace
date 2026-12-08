@@ -35,6 +35,19 @@ def test_correct_gains_scales_rows_and_keeps_bias():
     assert out2.meta["input_gain"]["jawOpen"] == 2.5             # 2.0 * 0.64**-0.5, cumulative record
 
 
+def test_correct_gains_symmetric_pairs_share_one_gain():
+    m = ArkitToFlame(np.ones((52, 109), np.float32), None, 100)
+    loop = {"eyeLookInLeft": {"slope": 0.25, "corr": 0.9}, "eyeLookInRight": {"slope": 1 / 9, "corr": 0.9},
+            "browOuterUpLeft": {"slope": 0.25, "corr": 0.9}, "jawOpen": {"slope": 0.25, "corr": 0.9}}
+    out, applied = correct_gains(m, loop, damping=0.5, symmetric=True)
+    # In: 2 and 3 -> sqrt(6) each; brow: 2 and an uncorrected right (1) -> sqrt(2) each; jaw has no pair
+    assert applied["eyeLookInLeft"] == applied["eyeLookInRight"] == round(6 ** 0.5, 3)
+    assert applied["browOuterUpLeft"] == applied["browOuterUpRight"] == round(2 ** 0.5, 3)
+    assert applied["jawOpen"] == 2.0
+    assert np.allclose(out.W[ARKIT_INDEX["browOuterUpRight"]], 2 ** 0.5)
+    assert np.allclose(out.W[ARKIT_INDEX["mouthPucker"]], 1.0)
+
+
 def test_sample_respects_pose_range():
     seeds = {"expression": np.zeros((5, 100), np.float32), "jaw_pose": np.zeros((5, 3), np.float32),
              "eye_pose": np.zeros((5, 6), np.float32)}
