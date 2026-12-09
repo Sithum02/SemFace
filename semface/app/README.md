@@ -32,7 +32,17 @@ cd "D:\FYP\New folder"
 | `audio_relay.py` | Opus to and from the relay server; routes 'V' voice and 'M' mouth per speaker |
 | `media.py` | camera, looping video file, mic, speaker mixer, A/V sync, jitter buffer |
 | `opus_codec.py` | Opus 24 kHz / 20 ms |
-| `ui.py` | lobby (with enrollment) and call window (PySide6) |
+| `ui.py` | lobby (with enrollment and the avatar gallery), styles, saved preferences |
+| `theme.py` | the light (default) and dark colours and the style sheet; `ui.apply_theme()` switches every open window at once |
+| `callview.py` | the call window: tiles, layouts, floating self view, dock, stats, chat/transcript panel |
+| `settings.py` | the settings dialog and device lists |
+| `avatars.py` | the avatar gallery (your saved avatars and refiners) |
+| `wizard.py` | "Create my avatar": photo, then `train.refiner.personalize` with progress |
+| `expression.py` | expressiveness, eye contact, idle presence, code interpolation (smooth motion) |
+| `backgrounds.py` | studio backgrounds, made procedurally; only the name is sent |
+| `dsp.py` | echo cancellation and noise suppression (pure numpy, ~0.5 ms per 20 ms chunk) |
+| `motion.py` | Natural motion (the displayed face follows the received one like a real head) and the bad-network simulator |
+| `recording.py` | call recording (what crossed the wire) and its reader; `tools/replay_call.py` renders it |
 | `selftest.py` | offline checks |
 | `headless.py` | `--headless`: the call without a window; logs stats, saves frames, writes a JSON summary |
 | `_fallbacks.py` | stand-ins used **only** if `semface.code.packet`, `semface.render` or the tracker can't be imported |
@@ -187,17 +197,65 @@ and to anyone who joins later.
 
 ## Call controls and HUD
 
-`P` self preview (your face drawn by the renderer, as others see it) · `V` your camera
-vs your avatar · `I` change reference · `R` send a keyframe · `S` snapshot to
-`outputs/` · `Q` leave.
+**Green room.** The call window opens before you join: your own face (avatar or
+camera), who is already in the room, and the dock with mic, camera, avatar,
+Settings, **Join now** (`J` or Enter) and Leave. Nothing is sent until you join.
+`--no-green-room` joins at once.
 
-- **Header:** motion kbps **we send**, counted as our packets' bytes (header + payload,
-  with the bytes per packet and packets per second) plus Opus kbps, once per
-  stream.
-- **Your tile:** fps sent, motion kbps, tracker ms, self-render fps and ms.
-- **Each remote tile:** received motion and audio kbps, rendered fps, render ms,
-  lost packets, **A/V drift** (rendered code's t_ms minus the audio playhead), and
-  `mouth from audio N%` while translated mouth is in use.
+**Keys in the call** (each is also a dock button or a menu entry):
+
+| key | does | key | does |
+|---|---|---|---|
+| `M` | mute / unmute | `T` | chat panel (badge: unread messages) |
+| `C` | stop / start the camera (others see you idle: blinks, breathing) | `L` | layout: grid, spotlight, sidebar |
+| `V` | your tile shows your avatar or your camera | `P` | settings (devices, mic meter, echo, noise, avatar, display) |
+| `A` | change avatar: your saved avatars, **Create my avatar…**, or images | `D` | statistics panel (More) |
+| `E` | reactions menu; `1`–`6` send one directly | `Y` | transcript panel (More) |
+| `H` | raise / lower your hand | `R` | record the call / stop (More) |
+| `K` | captions (with the relay) | `F` | full screen (More) |
+| `N` | reset your neutral face: 3 s countdown, then measured (More) | `S` | snapshot to `outputs/` (More) |
+| `G` | **Natural motion** on / off (dock button, blue = on) | `Esc` | leave the message box, or full screen |
+| `Q` | leave | `B` | dark mode / light mode (More) |
+
+Double-click a tile to pin it as the large face (spotlight and sidebar);
+otherwise the large face follows whoever is speaking. Your own tile floats as a
+picture-in-picture: drag it to any corner, and use its small button to switch
+between your avatar and your camera.
+
+**Settings** (`P`) apply while the call runs and are saved for next time:
+camera, microphone (with a level meter), speaker (with a test sound), **echo
+cancellation** and **noise suppression** (`dsp.py`), expressiveness (50–160 %),
+background, eye contact, theme (light / dark), smooth motion (auto / 60 fps / off), idle presence
+for cameras that are off, and join/leave sounds.
+
+**Light and dark mode.** The app opens in light mode. Switch at any time with the sun / moon button at
+the top right of the lobby, **More → Dark mode** (`B`) in a call, or Settings → Display → Theme; the
+change applies at once and is remembered. `--theme dark|light` (or `SEMFACE_THEME`) overrides the saved
+choice for one run. Names, captions and badges drawn over the video stay light on a dark band in
+both themes, so they read on any face.
+
+**Natural motion** (`G`, `motion.py`; on by default, saved). With it on, no face is drawn straight from the codes as they arrive. Each face is a displayed state that follows them like a real head: about 30 ms behind (the receiver reads 30 ms ahead in its buffer, so lips stay in sync), within human speed and acceleration limits. Through a short gap the motion carries on and slows down. A lost face, a long stall or a camera turned off is held in its last pose, alive: breathing, blinks, a slight sway, and the mouth moving with the voice. When the real face returns, the display glides to it (a 60 deg turn takes ~0.5 s, easing in and out) before showing it. With the camera off for over 5 s, the head settles to face the viewer. Off: codes are drawn as they arrive, with no delay. Measured with real recorded head motion through a simulated bad network (`tools/eval_natural_motion.py`): largest frame-to-frame jump 10.7 deg → 1.9 deg, frozen frames 4.6 % → 0, at a cost of 0.7 → 1.1 deg mean angle error. **Simulate a bad network** (Settings, Demo; `--netsim`) drops 20 % of the motion you receive and adds 0.3–0.6 s stalls, so the difference shows on a good network too.
+
+**Chat and transcript** (`T`, `Y`). Chat goes peer to peer on the ctrl channel;
+each receiver translates it into the language it hears through the relay (the
+original is shown under it). The transcript collects the relay's captions and
+the chat in time order; **Export…** saves it as Markdown.
+
+**Recording** (`R`, or `--record [FILE]` from the moment you join). It records
+what crossed the wire, not pixels: reference sets, motion messages, voices (Opus)
+and mouth packets, about 0.4 MB a minute for two people
+(`semface/app/recording.py`, `outputs/recordings/*.semrec`). Everyone in the
+call sees the REC badge. `python tools/replay_call.py FILE` renders it as an MP4
+with any renderer (`--info` shows what is in it and its size against 720p video).
+
+**Header:** room chip (click to copy the invite), REC, the face bitrate badge
+(our motion kbps against HD video), call timer and people count. **Tiles:** name,
+mute, hand, signal bars, speaking glow, reactions, captions. **Statistics** (`D`):
+for you, codes and messages per second, motion and audio kbps, the echo
+canceller's state (echo cut in dB and the delay it locked on); for each peer,
+received kbps, direct or relayed, render ms, latency, lost and skipped codes,
+A/V drift and how much of the mouth comes from translated audio, each with a
+60 s graph.
 
 ## How the codec works (`codec.py`)
 
@@ -375,6 +433,15 @@ python tests/test_app_protocol.py                 # multi-frame reference reasse
 python tests/test_app_relay.py                    # 'V'/'M' routing to the right speaker's face
 python tests/test_app_transport.py                # bundles in, playout, clock sync, tracked avatar, ICE filter, DTLS 1.2
 python tests/test_code_bundle.py                  # the 'Q' bundle format, Bundler, wire model
+python -m pytest tests/test_app_call_features.py  # layouts, meters, gallery, eye contact, smooth motion, settings,
+                                                  # backgrounds, wizard, chat + translation, transcript, echo path
+python -m pytest tests/test_app_signaling_resume.py   # signaling drops: grace period and resume
+python -m pytest tests/test_dsp.py                # echo canceller and noise suppressor
+python -m pytest tests/test_recording.py          # recording format, crash-safe reading, replay
+python -m pytest tests/test_app_motion.py         # natural motion: lag, gaps, hold, glide back; network simulator
+python tools/eval_natural_motion.py               # jumps and frozen frames, on vs off, good vs bad network
+python tools/app_ui_smoke.py                      # the real window, scripted through every control (offscreen)
+python tools/ui_preview.py                        # screenshots of made-up calls (public faces only)
 ```
 
 The three test files need only numpy (and Pillow for the stub). They also run under pytest.
@@ -387,8 +454,13 @@ The three test files need only numpy (and Pillow for the stub). They also run un
   only in the lobby.
 - The renderer is shared and locked. While a newcomer's avatar is being built
   (about 1 s for neural renderers), the other tiles pause.
-- `R` sends a keyframe. Nothing recalibrates on the receiver: expression is
-  sent relative to the sender's neutral face (calibrated at the sender).
+- Nothing recalibrates on the receiver: expression is sent relative to the
+  sender's neutral face (calibrated at the sender; `N` measures it again).
+- Echo cancellation assumes the mic and the speaker share a clock (a laptop's
+  own mic and speakers do). A USB mic with the built-in speakers drifts: the
+  echo cut falls from ~30 dB to 12–23 dB. Headphones avoid echo altogether.
+- Chat translation and captions need the relay; without it chat arrives in the
+  sender's language.
 - **GAGAvatar with its own refiner (the teacher) at ~10 fps on the RTX 2050** draws
   the newest due code and skips the rest: about 15 of 25 codes/s are skipped, and
   nothing queues. With the trained fast refiner (`--refiner-ckpt`) it draws all 25.

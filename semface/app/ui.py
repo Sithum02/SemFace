@@ -5,8 +5,7 @@
 LobbyDialog — capture 3–5 reference frames with on-screen prompts (neutral,
               smile, turn left, turn right, optional "aah"), or load image
               files; a display name; languages; create or join a room.
-CallWindow  — the in-call grid with per-tile bandwidth readouts, buttons with
-              keyboard shortcuts, and transient toasts.
+The call window itself (tiles, layouts, dock, stats) is in callview.py.
 
 Qt owns the main thread. The client never touches widgets from its workers:
 the call window polls a `refresh()` callback on a timer and gets plain `Tile`
@@ -45,21 +44,23 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
                                QPushButton, QSizePolicy,
                                QToolButton, QVBoxLayout, QWidget)
 
+from . import theme as th
 from .audio_relay import LANG_NAMES
 
 # ── palette ──────────────────────────────────────────────────────────────────
 
-BG = "#101216"
-SURFACE = "#1d2026"
-SURFACE_HI = "#282c34"
-BORDER = "#39404a"
-TEXT = "#ebeef2"
-MUTED = "#8c949e"
-ACCENT = "#4691fa"
-GREEN = "#6ed778"
-AMBER = "#ffbe3c"
-GREY = "#969696"
-RED = "#eb5555"
+# The colours live in theme.py (light and dark) and are read when drawing.
+# `ui.GREEN` etc. still work and give the current theme's colour.
+_PALETTE_NAMES = frozenset(k for k in th.PALETTES[th.DEFAULT]) | {"STYLESHEET"}
+
+
+def __getattr__(name):
+    if name == "STYLESHEET":
+        return th.stylesheet()
+    if name in _PALETTE_NAMES:
+        return getattr(th, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".semface_app")
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
@@ -79,121 +80,22 @@ MAX_REFERENCES = 5
 COUNTDOWN_S = 3.0
 POSE_PAUSE_S = 0.8           # breather between one capture and the next countdown
 
-STYLESHEET = f"""
-QWidget {{ color: {TEXT}; font-size: 13px; }}
-QDialog, QWidget#root {{ background: {BG}; }}
-QFrame#card {{ background: {SURFACE}; border-radius: 16px; }}
-QLabel[role="h1"] {{ font-size: 26px; font-weight: 600; }}
-QLabel[role="h2"] {{ font-size: 17px; font-weight: 600; }}
-QLabel[role="title"] {{ font-size: 18px; font-weight: 600; }}
-QLabel[role="muted"] {{ color: {MUTED}; font-size: 12px; }}
-QLabel[role="field"] {{ color: {MUTED}; font-size: 12px; font-weight: 600; }}
-QLabel[role="key"] {{ background: rgba(0, 0, 0, 80); border-radius: 5px;
-                      padding: 1px 6px; font-size: 11px; font-weight: 700; }}
-QLabel#roomChip {{ background: #1d3456; border-radius: 11px; padding: 3px 10px;
-                   font-size: 13px; font-weight: 600; }}
-QLineEdit {{ background: {SURFACE_HI}; border: 1px solid {BORDER}; border-radius: 10px;
-             padding: 8px 12px; font-size: 15px; selection-background-color: {ACCENT}; }}
-QLineEdit:focus {{ border: 2px solid {ACCENT}; padding: 7px 11px; }}
-QPushButton {{ background: {SURFACE_HI}; border: 1px solid {BORDER}; border-radius: 10px;
-               padding: 9px 16px; font-weight: 600; }}
-QPushButton:hover {{ background: #333842; }}
-QPushButton:disabled {{ color: {MUTED}; background: #22262d; }}
-QPushButton[kind="primary"] {{ background: {ACCENT}; border: none; font-size: 15px; }}
-QPushButton[kind="primary"]:hover {{ background: #5aa0ff; }}
-QPushButton[kind="primary"]:disabled {{ background: #2a3f5e; color: #9aa7b8; }}
-QPushButton[kind="danger"] {{ background: {RED}; border: none; }}
-QPushButton[kind="danger"]:hover {{ background: #f06a6a; }}
-QPushButton[kind="toggle_on"] {{ background: #2f5a3a; border: 1px solid #3f7a4c; }}
-QPushButton[kind="toggle_on"]:hover {{ background: #386b45; }}
-QPushButton[kind="ghost"] {{ background: transparent; padding: 4px 12px; font-size: 12px; }}
-QPushButton[kind="ghost"]:hover {{ background: {SURFACE_HI}; }}
-QComboBox {{ background: {SURFACE_HI}; border: 1px solid {BORDER}; border-radius: 10px;
-             padding: 7px 12px; font-size: 15px; }}
-QComboBox:focus {{ border: 2px solid {ACCENT}; padding: 6px 11px; }}
-QComboBox QAbstractItemView {{ background: {SURFACE_HI}; border: 1px solid {BORDER};
-                               selection-background-color: {ACCENT}; }}
-QFrame#segment {{ background: {BG}; border-radius: 12px; }}
-QPushButton[kind="segment"] {{ background: transparent; border: none; color: {MUTED};
-                               border-radius: 9px; padding: 8px; }}
-QPushButton[kind="segment"]:hover {{ background: {SURFACE_HI}; color: {TEXT}; }}
-QPushButton[kind="segment"]:checked {{ background: {ACCENT}; color: {TEXT}; }}
-QPushButton[kind="room"] {{ background: {BG}; border: none; border-radius: 9px;
-                            padding: 0px; text-align: left; }}
-QPushButton[kind="room"]:hover {{ background: {SURFACE_HI}; }}
-QPushButton[kind="room"]:checked {{ background: #1f3550; }}
-QPushButton[kind="room"]:disabled {{ background: {BG}; }}
-QToolButton[kind="thumb"] {{ border: 2px solid transparent; border-radius: 12px;
-                             padding: 1px; background: transparent; }}
-QToolButton[kind="thumb"]:hover {{ border-color: {MUTED}; }}
-QToolButton[kind="thumb"]:checked {{ border-color: {ACCENT}; }}
-QCheckBox {{ spacing: 10px; font-weight: 600; }}
-QMessageBox {{ background: {SURFACE}; }}
-"""
-
-
-@dataclass
-class Tile:
-    title: str
-    image: Optional[np.ndarray]          # BGR, any size
-    subtitle: str = ""
-    status: str = ""                     # shown centred when `image` is None
-    accent: str = GREEN
-    inset: Optional[np.ndarray] = None   # picture-in-picture, top-right corner
-    inset_label: str = ""
-    badge: str = ""                      # chip in the top-left corner
-    badge_color: str = ACCENT
-    caption: str = ""                    # translated speech, above the name
-
-
-@dataclass(frozen=True)
-class Control:
-    key: str
-    label: str
-    action: str
-    kind: str = "default"                # default | danger | toggle_on
-
-
-SELF_VIEW_CONTROL = Control("V", "Self view", "selfview")
-
-CALL_CONTROLS = [
-    Control("R", "Recalibrate", "recalibrate"),
-    Control("S", "Snapshot", "snapshot"),
-    Control("Q", "Leave", "leave", "danger"),
-]
-
-
-@dataclass
-class CallState:
-    """What the call window shows on one refresh."""
-    tiles: list
-    header: str = ""
-    controls: list = field(default_factory=lambda: list(CALL_CONTROLS))
-
-
 # ── application ──────────────────────────────────────────────────────────────
 
 _interrupted = False
 
 
 def ensure_app() -> QApplication:
-    """Create (once) the QApplication with the dark theme and Ctrl+C handling."""
+    """Create (once) the QApplication with the saved theme (light unless set
+    otherwise; SEMFACE_THEME=dark|light overrides) and Ctrl+C handling."""
     app = QApplication.instance()
     if app is not None:
         return app
     app = QApplication(sys.argv[:1])
     app.setApplicationName("SemFace")
     app.setStyle("Fusion")
-    pal = QPalette()
-    for role, color in ((QPalette.Window, BG), (QPalette.WindowText, TEXT),
-                        (QPalette.Base, SURFACE_HI), (QPalette.AlternateBase, SURFACE),
-                        (QPalette.Text, TEXT), (QPalette.Button, SURFACE_HI),
-                        (QPalette.ButtonText, TEXT), (QPalette.Highlight, ACCENT),
-                        (QPalette.HighlightedText, "#ffffff"), (QPalette.ToolTipBase, SURFACE),
-                        (QPalette.ToolTipText, TEXT), (QPalette.PlaceholderText, MUTED)):
-        pal.setColor(role, QColor(color))
-    app.setPalette(pal)
-    app.setStyleSheet(STYLESHEET)
+    th.use(os.environ.get("SEMFACE_THEME") or load_prefs().get("theme") or th.DEFAULT)
+    _style(app)
     # Every window here runs its own local event loop and ends it explicitly.
     app.setQuitOnLastWindowClosed(False)
 
@@ -210,6 +112,36 @@ def ensure_app() -> QApplication:
     wake.start(200)
     app._wake_timer = wake
     return app
+
+
+def _style(app: QApplication):
+    pal = QPalette()
+    for role, color in ((QPalette.Window, th.BG), (QPalette.WindowText, th.TEXT),
+                        (QPalette.Base, th.FIELD), (QPalette.AlternateBase, th.SURFACE_HI),
+                        (QPalette.Text, th.TEXT), (QPalette.Button, th.BUTTON),
+                        (QPalette.ButtonText, th.TEXT), (QPalette.Highlight, th.ACCENT),
+                        (QPalette.HighlightedText, th.ON_ACCENT), (QPalette.ToolTipBase, th.SURFACE),
+                        (QPalette.ToolTipText, th.TEXT), (QPalette.PlaceholderText, th.MUTED),
+                        (QPalette.Light, th.SURFACE), (QPalette.Mid, th.BORDER), (QPalette.Dark, th.BORDER)):
+        pal.setColor(role, QColor(color))
+    app.setPalette(pal)
+    app.setStyleSheet(th.stylesheet())
+
+
+def apply_theme(name: str) -> bool:
+    """Switch every open window to the light or dark theme now (True if it
+    changed). Windows with a `retheme()` method redo what they drew once."""
+    if not th.use(name):
+        return False
+    app = QApplication.instance()
+    if app is not None:
+        _style(app)
+        for w in QApplication.topLevelWidgets():
+            fn = getattr(w, "retheme", None)
+            if callable(fn):
+                fn()
+            w.update()
+    return True
 
 
 def interrupted() -> bool:
@@ -355,342 +287,6 @@ def _button(text: str, kind: str = "default") -> QPushButton:
     return b
 
 
-# ── tiles ────────────────────────────────────────────────────────────────────
-
-def _caption_lines(text: str, font: QFont, width: float, max_lines: int) -> list:
-    """The last `max_lines` lines of `text` wrapped to `width`. Qt does the
-    breaking, so scripts written without spaces wrap too."""
-    layout = QTextLayout(text, font)
-    option = QTextOption()
-    option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
-    layout.setTextOption(option)
-    units = text.encode("utf-16-le")                # Qt counts in UTF-16 units
-    lines = []
-    layout.beginLayout()
-    while True:
-        line = layout.createLine()
-        if not line.isValid():
-            break
-        line.setLineWidth(width)
-        start, end = line.textStart(), line.textStart() + line.textLength()
-        lines.append(units[2 * start:2 * end].decode("utf-16-le", "ignore").strip())
-    layout.endLayout()
-    if len(lines) > max_lines:
-        lines = lines[-max_lines:]
-        lines[0] = "…" + lines[0]
-    return lines
-
-
-def _paint_caption(p: QPainter, text: str, r: QRectF, bottom: float):
-    """Subtitle box centred in tile `r`, its lower edge at `bottom`."""
-    s = r.width()
-    font = _font(15 if s >= 300 else 13, True)
-    fm = QFontMetrics(font)
-    lines = _caption_lines(text, font, s - 56, 3 if s >= 300 else 2)
-    if not lines:
-        return
-    line_h = fm.height() + 2
-    w = min(s - 24, max(fm.horizontalAdvance(x) for x in lines) + 24)
-    box = QRectF(r.center().x() - w / 2, bottom - line_h * len(lines) - 10,
-                 w, line_h * len(lines) + 10)
-    p.setPen(Qt.NoPen)
-    p.setBrush(QColor(0, 0, 0, 185))
-    p.drawRoundedRect(box, 8, 8)
-    for i, line in enumerate(lines):
-        _text(p, QRectF(box.left() + 4, box.top() + 5 + i * line_h, box.width() - 8, line_h),
-              line, font, TEXT, Qt.AlignCenter)
-
-
-def paint_tile(p: QPainter, t: Tile, r: QRectF):
-    s = r.width()
-    radius = max(8.0, s / 24)
-    path = QPainterPath()
-    path.addRoundedRect(r, radius, radius)
-    stats_font, name_font = _font(12), _font(15, True)
-    stats = _wrap_stats(t.subtitle, QFontMetrics(stats_font), s - 28) if t.subtitle else []
-    bottom_h = 48 + 17 * len(stats)
-    accent = QColor(t.accent)
-
-    p.save()
-    p.setClipPath(path)
-    if t.image is not None:
-        _draw_cover(p, r, t.image)
-        _bottom_shade(p, r, bottom_h + 30, 200)
-    else:
-        p.fillRect(r, QColor(SURFACE))
-        center = QPointF(r.center().x(), r.top() + s * 0.40)
-        rad = s * 0.16
-        p.setPen(Qt.NoPen)
-        p.setBrush(_mix(SURFACE, accent, 0.22))
-        p.drawEllipse(center, rad, rad)
-        _text(p, QRectF(center.x() - rad, center.y() - rad, 2 * rad, 2 * rad),
-              _initials(t.title), _font(max(14, rad * 0.8), True), accent, Qt.AlignCenter)
-        status = t.status or "waiting…"
-        if status.endswith(("…", "...")):
-            _spinner(p, center, rad + 8, accent)
-        f = _font(15)
-        status = QFontMetrics(f).elidedText(status, Qt.ElideRight, int(s - 32))
-        _text(p, QRectF(r.left() + 16, center.y() + rad + 16, s - 32, 28), status, f, MUTED,
-              Qt.AlignCenter)
-        _bottom_shade(p, r, bottom_h, 90)
-    p.restore()
-
-    p.setPen(QPen(QColor(BORDER), 1))
-    p.setBrush(Qt.NoBrush)
-    p.drawPath(path)
-
-    inset_w = 0.0
-    if t.inset is not None:
-        inset_w = max(48.0, s * 0.30)
-        ih_ = inset_w * 4 / 3 if t.inset.shape[0] > t.inset.shape[1] * 1.1 else inset_w
-        ir = QRectF(r.right() - 10 - inset_w, r.top() + 10, inset_w, ih_)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#ebebeb"))
-        p.drawRoundedRect(ir.adjusted(-2, -2, 2, 2), radius / 2 + 2, radius / 2 + 2)
-        _draw_cover(p, ir, t.inset, radius / 2)
-        if t.inset_label:
-            _text(p, QRectF(ir.left(), ir.bottom() - 22, ir.width(), 18), t.inset_label,
-                  _font(11, True), TEXT, Qt.AlignCenter, shadow=True)
-
-    if t.badge:
-        f = _font(12, True)
-        fm = QFontMetrics(f)
-        label = fm.elidedText(t.badge, Qt.ElideRight, int(s - 60 - inset_w))
-        br = QRectF(r.left() + 10, r.top() + 10, fm.horizontalAdvance(label) + 20, 24)
-        p.setPen(Qt.NoPen)
-        p.setBrush(_alpha(_mix("#000000", t.badge_color, 0.75), 230))
-        p.drawRoundedRect(br, 12, 12)
-        _text(p, br, label, f, TEXT, Qt.AlignCenter)
-
-    # Name pill, then the stats lines underneath it.
-    fm = QFontMetrics(name_font)
-    name = fm.elidedText(t.title, Qt.ElideRight, int(s - 60))
-    name_y = r.bottom() - 14 - 17 * len(stats) - 14
-    pill = QRectF(r.left() + 12, name_y - 14, fm.horizontalAdvance(name) + 36, 28)
-    p.setPen(Qt.NoPen)
-    p.setBrush(QColor(0, 0, 0, 140))
-    p.drawRoundedRect(pill, 14, 14)
-    p.setBrush(accent)
-    p.drawEllipse(QPointF(pill.left() + 14, name_y), 5, 5)
-    _text(p, QRectF(pill.left() + 26, pill.top(), pill.width() - 26, 28), name, name_font,
-          TEXT, Qt.AlignLeft | Qt.AlignVCenter)
-    if t.caption:
-        _paint_caption(p, t.caption, r, pill.top() - 8)
-    for i, line in enumerate(stats):
-        _text(p, QRectF(r.left() + 14, name_y + 17 + 17 * i, s - 28, 17), line, stats_font,
-              AMBER, Qt.AlignLeft | Qt.AlignVCenter, shadow=True)
-
-
-class TileGrid(QWidget):
-    """Lays the tiles out as large as the widget allows, plus the toast."""
-
-    MARGIN, GAP = 16, 12
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.tiles: list = []
-        self._toast = ("", 0.0, 0.0)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.setMinimumSize(320, 240)
-
-    def set_tiles(self, tiles: list):
-        self.tiles = tiles
-        self.update()
-
-    def toast(self, message: str, seconds: float = 2.5):
-        now = time.monotonic()
-        self._toast = (message, now, now + seconds)
-        self.update()
-
-    @staticmethod
-    def layout_for(n: int) -> tuple[int, int]:
-        n = max(1, n)
-        cols = int(np.ceil(np.sqrt(n)))
-        return cols, int(np.ceil(n / cols))
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform
-                         | QPainter.TextAntialiasing)
-        cols, rows = self.layout_for(len(self.tiles))
-        m, g = self.MARGIN, self.GAP
-        size = min((self.width() - 2 * m - (cols - 1) * g) / cols,
-                   (self.height() - 2 * m - (rows - 1) * g) / rows)
-        size = max(size, 64.0)
-        gw, gh = cols * size + (cols - 1) * g, rows * size + (rows - 1) * g
-        x0, y0 = (self.width() - gw) / 2, (self.height() - gh) / 2
-        for i, tile in enumerate(self.tiles):
-            r, c = divmod(i, cols)
-            paint_tile(p, tile, QRectF(x0 + c * (size + g), y0 + r * (size + g), size, size))
-
-        msg, t0, t1 = self._toast
-        now = time.monotonic()
-        if msg and now < t1:
-            a = max(0.0, min(1.0, (t1 - now) / 0.4, (now - t0) / 0.15))
-            f = _font(14, True)
-            w = QFontMetrics(f).horizontalAdvance(msg) + 36
-            tr = QRectF((self.width() - w) / 2, y0 + gh - 54, w, 36)
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(12, 12, 12, int(215 * a)))
-            p.drawRoundedRect(tr, 18, 18)
-            _text(p, tr, msg, f, _alpha(TEXT, int(255 * a)), Qt.AlignCenter)
-        p.end()
-
-
-# ── call window ──────────────────────────────────────────────────────────────
-
-class _ControlButton(QPushButton):
-    """A button with a keycap on the left, e.g. [R] Recalibrate."""
-
-    def __init__(self, ctl: Control):
-        super().__init__()
-        self.setProperty("kind", ctl.kind)
-        self.setCursor(Qt.PointingHandCursor)
-        self.setFocusPolicy(Qt.NoFocus)             # keys belong to the window
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(14, 0, 16, 0)
-        lay.setSpacing(8)
-        for text, role in ((ctl.key, "key"), (ctl.label, "")):
-            lab = _label(text, role)
-            lab.setAttribute(Qt.WA_TransparentForMouseEvents)
-            if not role:
-                lab.setStyleSheet("font-weight: 600; background: transparent;")
-            lay.addWidget(lab)
-        self.setFixedHeight(40)
-        self.setMinimumWidth(lay.sizeHint().width())
-
-
-class CallWindow(QWidget):
-    """The call window.
-
-    `refresh()` is called on the GUI thread about 30 times a second and returns
-    a CallState (or None to keep the current one). Button presses, shortcut keys
-    and closing the window arrive at `on_action(name)`; closing sends "leave".
-    """
-
-    closed = Signal()
-
-    def __init__(self, title: str, room: str, tile_size: int,
-                 refresh: Callable[[], Optional[CallState]],
-                 on_action: Callable[[str], None], fps: int = 30):
-        super().__init__()
-        ensure_app()
-        self.setObjectName("root")
-        self.setWindowTitle(f"{title} — {room}")
-        self._refresh, self._on_action = refresh, on_action
-        self._controls: tuple = ()
-        self._count = -1
-        self._tile_size = tile_size
-        self._closed = False
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(0)
-
-        header = QWidget()
-        hl = QVBoxLayout(header)
-        hl.setContentsMargins(24, 14, 24, 0)
-        hl.setSpacing(4)
-        top = QHBoxLayout()
-        top.setSpacing(12)
-        top.addWidget(_label(title, "title"))
-        chip = QLabel(f"# {room}")
-        chip.setObjectName("roomChip")
-        top.addWidget(chip)
-        top.addStretch(1)
-        self._count_label = _label("", "muted")
-        self._count_label.setStyleSheet("font-weight: 600; font-size: 13px;")
-        top.addWidget(self._count_label)
-        hl.addLayout(top)
-        self._stats_label = _label("", "muted")
-        hl.addWidget(self._stats_label)
-        root.addWidget(header)
-
-        self.grid = TileGrid()
-        root.addWidget(self.grid, 1)
-
-        footer = QWidget()
-        self._footer = QHBoxLayout(footer)
-        self._footer.setContentsMargins(16, 4, 16, 16)
-        self._footer.setSpacing(10)
-        root.addWidget(footer)
-
-        self.resize(*self._size_for(1))
-        self._timer = QTimer(self)
-        self._timer.timeout.connect(self._tick)
-        self._timer.start(int(1000 / fps))
-
-    def _size_for(self, n: int) -> tuple[int, int]:
-        cols, rows = TileGrid.layout_for(n)
-        g, m = TileGrid.GAP, TileGrid.MARGIN
-        w = max(760, cols * self._tile_size + (cols - 1) * g + 2 * m)
-        h = rows * self._tile_size + (rows - 1) * g + 2 * m + 64 + 60
-        screen = self.screen().availableGeometry() if self.screen() else None
-        if screen is not None:
-            w, h = min(w, int(screen.width() * 0.95)), min(h, int(screen.height() * 0.9))
-        return w, h
-
-    def _tick(self):
-        state = self._refresh()
-        if state is None or self._closed:
-            return
-        self.grid.set_tiles(state.tiles)
-        self._stats_label.setText(state.header)
-        n = len(state.tiles)
-        if n != self._count:
-            self._count_label.setText(f"<span style='color:{GREEN}'>●</span> {n} in call")
-            if self._count >= 0 and not (self.isMaximized() or self.isFullScreen()):
-                w, h = self._size_for(n)
-                self.resize(max(w, self.width()), max(h, self.height()))
-            self._count = n
-        controls = tuple(state.controls)
-        if controls != self._controls:
-            self._set_controls(controls)
-
-    def _set_controls(self, controls: tuple):
-        self._controls = controls
-        while self._footer.count():
-            item = self._footer.takeAt(0)
-            if item.widget() is not None:
-                item.widget().deleteLater()
-        self._footer.addStretch(1)
-        for ctl in controls:
-            b = _ControlButton(ctl)
-            b.clicked.connect(lambda _=False, a=ctl.action: self._on_action(a))
-            self._footer.addWidget(b)
-        self._footer.addStretch(1)
-
-    def toast(self, message: str, seconds: float = 2.5):
-        self.grid.toast(message, seconds)
-
-    def snapshot(self, path: str) -> bool:
-        return self.grab().save(path)
-
-    def choose_images(self, start_dir: str) -> list:
-        """Ask for a new reference set; [] if the user cancels. The call keeps
-        running behind the dialog."""
-        return _ask_image_paths(self, start_dir)
-
-    def keyPressEvent(self, event):
-        if event.key() == Qt.Key_Escape:
-            self.close()
-            return
-        key = event.text().upper()
-        for ctl in self._controls:
-            if key and key == ctl.key.upper():
-                self._on_action(ctl.action)
-                return
-        super().keyPressEvent(event)
-
-    def closeEvent(self, event):
-        if not self._closed:
-            self._closed = True
-            self._timer.stop()
-            self._on_action("leave")
-            self.closed.emit()
-        event.accept()
-
-
 # ── loading ──────────────────────────────────────────────────────────────────
 
 class _Spinner(QWidget):
@@ -705,9 +301,9 @@ class _Spinner(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         c, r = QPointF(self.width() / 2, self.height() / 2), self.width() / 2 - 6
-        p.setPen(QPen(QColor(SURFACE_HI), 4))
+        p.setPen(QPen(QColor(th.SURFACE_HI), 4))
         p.drawEllipse(c, r, r)
-        _spinner(p, c, r, ACCENT, 4)
+        _spinner(p, c, r, th.ACCENT, 4)
         p.end()
 
 
@@ -847,6 +443,8 @@ class LobbyResult:
     translate_server: str = ""           # relay (voice/translation) server endpoint
     speaks: str = "en"                   # language you speak
     hear: str = ""                       # language you hear; "" = original voices
+    avatar: str = ""                     # a pre-tracked avatar (.pt) instead of references
+    refiner: str = ""                    # its personal refiner, if it has one
 
 
 # ── lobby ────────────────────────────────────────────────────────────────────
@@ -871,7 +469,7 @@ class _Preview(QWidget):
         r = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
         path = QPainterPath()
         path.addRoundedRect(r, 14, 14)
-        p.fillPath(path, QColor(BG))
+        p.fillPath(path, QColor(th.BG))
         if self.camera_on and self.live is not None:
             _draw_cover(p, r, self.live, 14)
             c = r.center() - QPointF(0, 10)
@@ -880,14 +478,14 @@ class _Preview(QWidget):
             p.drawEllipse(c, 78, 102)
             live = QRectF(10, 10, 56, 24)
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(RED))
+            p.setBrush(QColor(th.RED))
             p.drawRoundedRect(live, 12, 12)
-            _text(p, live, "LIVE", _font(12, True), TEXT, Qt.AlignCenter)
+            _text(p, live, "LIVE", _font(12, True), th.MEDIA_TEXT, Qt.AlignCenter)
             if self.countdown is not None:
                 p.setBrush(QColor(0, 0, 0, 170))
                 p.drawEllipse(c, 46, 46)
                 _text(p, QRectF(c.x() - 46, c.y() - 46, 92, 92), str(self.countdown),
-                      _font(48, True), TEXT, Qt.AlignCenter)
+                      _font(48, True), th.MEDIA_TEXT, Qt.AlignCenter)
             if self.prompt:
                 f = _font(13, True)
                 text = QFontMetrics(f).elidedText(self.prompt, Qt.ElideRight, int(r.width() - 36))
@@ -895,23 +493,23 @@ class _Preview(QWidget):
                 p.setPen(Qt.NoPen)
                 p.setBrush(QColor(0, 0, 0, 175))
                 p.drawRoundedRect(banner, 10, 10)
-                _text(p, banner, text, f, TEXT, Qt.AlignCenter)
+                _text(p, banner, text, f, th.MEDIA_TEXT, Qt.AlignCenter)
         elif self.camera_on:
-            _spinner(p, r.center(), 22, ACCENT)
+            _spinner(p, r.center(), 22, th.ACCENT)
         elif self.image is not None:
             _draw_cover(p, r, self.image, 14)
         else:
             c = r.center() - QPointF(0, 20)
-            p.setPen(QPen(QColor(BORDER), 2))
+            p.setPen(QPen(QColor(th.BORDER), 2))
             p.setBrush(Qt.NoBrush)
             p.drawEllipse(c - QPointF(0, 18), 34, 34)
             p.drawArc(QRectF(c.x() - 60, c.y() + 24, 120, 76), 0, 180 * 16)
             _text(p, QRectF(r.left(), r.bottom() - 60, r.width(), 30),
-                  "No reference frames yet", _font(14), MUTED, Qt.AlignCenter)
+                  "No reference frames yet", _font(14), th.MUTED, Qt.AlignCenter)
         now = time.monotonic()
         if now < self.flash_until:
             p.fillPath(path, QColor(255, 255, 255, int(255 * (self.flash_until - now) / 0.25)))
-        p.setPen(QPen(QColor(BORDER), 1))
+        p.setPen(QPen(QColor(th.BORDER), 1))
         p.setBrush(Qt.NoBrush)
         p.drawPath(path)
         p.end()
@@ -934,10 +532,10 @@ class _RoomRow(QPushButton):
         lay.setContentsMargins(12, 0, 12, 0)
         lay.setSpacing(8)
         names = ", ".join(str(x.get("name", "?")) for x in people)
-        parts = ((f"<span style='color:{GREEN}'>●</span>", "font-size: 10px;"),
+        parts = ((f"<span style='color:{th.GREEN}'>●</span>", "font-size: 10px;"),
                  (room, "font-size: 14px; font-weight: 600;"),
                  (None, ""),
-                 (f"{len(people)} · {names}", f"color: {MUTED}; font-size: 12px;"))
+                 (f"{len(people)} · {names}", f"color: {th.MUTED}; font-size: 12px;"))
         for text, style in parts:
             if text is None:
                 lay.addStretch(1)
@@ -956,13 +554,17 @@ class LobbyDialog(QDialog):
                  video: Optional[str] = None,
                  examples_dir: Optional[str] = None, capture_dir: Optional[str] = None,
                  preview_self: bool = True, translate_server: str = "",
-                 speaks: str = "en", hear: str = ""):
+                 speaks: str = "en", hear: str = "",
+                 avatars: Optional[list] = None, avatar: str = ""):
         super().__init__()
         self.setWindowTitle("SemFace — Lobby")
         self.camera_index = camera
         self.video_path = video                     # capture poses from this file instead
         self.capture_dir = capture_dir or os.path.join(CONFIG_DIR, "captures")
         self.reference_paths: list = []
+        self.avatars = list(avatars or [])          # avatars.AvatarChoice, pre-tracked faces
+        self.avatar_choice = None                   # the one chosen (wins over references)
+        self.avatar_buttons: list = []
         self.result_value: Optional[LobbyResult] = None
         self.mode = "join" if room else "create"
         self._codes = {"create": random_room_code(), "join": room}
@@ -980,9 +582,20 @@ class LobbyDialog(QDialog):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(24, 20, 24, 14)
         outer.setSpacing(6)
-        outer.addWidget(_label("SemFace", "h1"))
-        sub = _label("Capture your reference frames and choose a name, then create or join a room.")
-        sub.setStyleSheet(f"color: {MUTED}; font-size: 14px;")
+        top = QHBoxLayout()
+        top.addWidget(_label("SemFace", "h1"))
+        top.addStretch(1)
+        self.theme_btn = QToolButton()
+        self.theme_btn.setObjectName("headerIcon")
+        self.theme_btn.setIconSize(QSize(20, 20))
+        self.theme_btn.setCursor(Qt.PointingHandCursor)
+        self.theme_btn.setFocusPolicy(Qt.NoFocus)
+        self.theme_btn.clicked.connect(self._toggle_theme)
+        top.addWidget(self.theme_btn, 0, Qt.AlignTop)
+        outer.addLayout(top)
+        self._show_theme_button()
+        sub = _label("Choose how you look and what to call you, then create or join a room.", "muted")
+        sub.setStyleSheet("font-size: 14px;")
         outer.addWidget(sub)
         outer.addSpacing(12)
         cards = QHBoxLayout()
@@ -1012,6 +625,11 @@ class LobbyDialog(QDialog):
         existing = [p for p in (references or []) if os.path.isfile(p)]
         if existing:
             self._set_references(existing)
+        chosen = next((a for a in self.avatars if avatar and a.tracked
+                       and os.path.normcase(os.path.abspath(a.tracked)) == os.path.normcase(os.path.abspath(avatar))),
+                      None)
+        if chosen is not None:
+            self._pick_avatar(chosen)
         (self.room_edit if name else self.name_edit).setFocus()
         QTimer.singleShot(0, self._fetch_rooms)
         self.resize(1040, 720)
@@ -1028,9 +646,9 @@ class LobbyDialog(QDialog):
 
     def _build_reference_card(self, examples_dir, preview_self) -> QFrame:
         card, lay = self._card()
-        lay.addWidget(_label("Reference frames", "h2"))
-        lay.addWidget(_label("3–5 pictures of your face, sent once. Everyone else in "
-                             "the room draws you from them.", "muted"))
+        lay.addWidget(_label("Your face", "h2"))
+        lay.addWidget(_label("3–5 pictures of you, or one of your avatars, sent once. Everyone "
+                             "else in the room draws you from it.", "muted"))
         lay.addSpacing(8)
         self.preview = _Preview()
         lay.addWidget(self.preview, 0, Qt.AlignHCenter)
@@ -1061,6 +679,33 @@ class LobbyDialog(QDialog):
         self.message.setWordWrap(True)
         self.message.setMinimumHeight(22)
         lay.addWidget(self.message)
+
+        from .wizard import tracker_available
+        self._can_create = tracker_available()
+        if self.avatars or self._can_create:
+            lay.addWidget(_label("Or appear as one of your avatars  (✦ has its own refiner: sharpest)"
+                                 if self.avatars else "Or make a personal avatar from one photo", "field"))
+            self.av_row = QHBoxLayout()
+            self.av_row.setSpacing(8)
+            self.av_row.addStretch(1)
+            for choice in self.avatars[:6]:
+                self._add_avatar_button(choice)
+            if self._can_create:
+                make = QToolButton()
+                make.setProperty("kind", "thumb")
+                make.setCursor(Qt.PointingHandCursor)
+                make.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+                make.setText("Create…")
+                make.setToolTip("Create my avatar: one photo -> a personal avatar with its own refiner "
+                                "(5-15 min on this GPU)")
+                from . import icons
+                make.setIcon(icons.icon("sparkle", 52, th.MUTED))
+                self._make_btn = make
+                make.setIconSize(QSize(52, 52))
+                make.clicked.connect(self._create_avatar)
+                self.av_row.addWidget(make)
+            self.av_row.addStretch(1)
+            lay.addLayout(self.av_row)
 
         self.example_buttons = []
         if examples_dir and os.path.isdir(examples_dir):
@@ -1094,7 +739,7 @@ class LobbyDialog(QDialog):
         self.preview_check.setChecked(preview_self)
         self.preview_check.setCursor(Qt.PointingHandCursor)
         lay.addWidget(self.preview_check)
-        note = _label("uses one extra render per frame · toggle anytime with P", "muted")
+        note = _label("uses one extra render per frame · switch anytime with V", "muted")
         note.setContentsMargins(30, 0, 0, 0)
         lay.addWidget(note)
         self._update_camera_buttons()
@@ -1232,13 +877,38 @@ class LobbyDialog(QDialog):
         self._debounce.start(800)
         self._refresh_state()
 
-    def _msg(self, text: str, color: str = MUTED):
+    def _show_theme_button(self):
+        from . import icons
+        dark = th.is_dark()
+        self.theme_btn.setIcon(icons.icon("sun" if dark else "moon", 20, th.MUTED))
+        self.theme_btn.setToolTip("Light mode" if dark else "Dark mode")
+
+    def _toggle_theme(self):
+        apply_theme("light" if th.is_dark() else "dark")
+        save_prefs(theme=th.NAME)
+
+    def retheme(self):
+        """The theme changed: redo the colours set once."""
+        from . import icons
+        self._show_theme_button()
+        if getattr(self, "_make_btn", None) is not None:
+            self._make_btn.setIcon(icons.icon("sparkle", 52, th.MUTED))
+        old = th.PALETTES["dark" if th.NAME == "light" else "light"]
+        for label in (self.message, self.note):              # same meaning, new theme's colour
+            sheet = label.styleSheet()
+            for key in ("RED", "AMBER", "GREEN", "MUTED"):
+                if old[key] in sheet:
+                    label.setStyleSheet(sheet.replace(old[key], getattr(th, key)))
+                    break
+        self._populate_rooms()
+
+    def _msg(self, text: str, color: str = ""):
         self.message.setText(text)
-        self.message.setStyleSheet(f"color: {color};")
+        self.message.setStyleSheet(f"color: {color or th.MUTED};")
 
     def validate(self) -> str:
-        if not self.reference_paths:
-            return "Add reference frames: capture your poses, choose files, or pick an example."
+        if not self.reference_paths and self.avatar_choice is None:
+            return "Add your face: capture your poses, choose files, or pick one of your avatars."
         if self.cam is not None:
             return "Finish capturing your poses first (Done or Esc)."
         if not self.name_edit.text().strip():
@@ -1265,26 +935,95 @@ class LobbyDialog(QDialog):
     def _refresh_state(self, *_):
         problem = self.validate()
         self.submit_btn.setEnabled(not problem)
-        note, color = self.room_note(), AMBER
+        note, color = self.room_note(), th.AMBER
         if not note and problem:
-            note, color = problem, MUTED
+            note, color = problem, th.MUTED
         self.note.setText(note)
         self.note.setStyleSheet(f"color: {color};")
 
     def _submit(self):
         if self.validate():
             return
+        av = self.avatar_choice
         self.result_value = LobbyResult(
             name=self.name_edit.text().strip(),
             room=self.room_edit.text().strip(),
-            references=list(self.reference_paths),
+            references=[] if av is not None else list(self.reference_paths),
             signaling=self.server_edit.text().strip(),
             created=self.mode == "create",
             preview_self=self.preview_check.isChecked(),
             translate_server=self.translate_edit.text().strip(),
             speaks=self.speaks_box.currentData(),
-            hear=self.hear_box.currentData())
+            hear=self.hear_box.currentData(),
+            avatar=(av.tracked or "") if av is not None else "",
+            refiner=(av.refiner or "") if av is not None else "")
         self.accept()
+
+    # ── avatars ──────────────────────────────────────────────────────────────
+
+    def _add_avatar_button(self, choice, index: Optional[int] = None):
+        from .avatars import thumbnail_bgr
+        img = thumbnail_bgr(choice)
+        if img is None:
+            return None
+        b = QToolButton()
+        b.setProperty("kind", "thumb")
+        b.setCheckable(True)
+        b.setCursor(Qt.PointingHandCursor)
+        b.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+        b.setText(choice.name[:10] + (" ✦" if choice.refiner else ""))
+        b.setToolTip(choice.tracked + ("\nwith its personal refiner" if choice.refiner else ""))
+        b.setIcon(QIcon(_rounded_thumb(QPixmap.fromImage(to_qimage(img)), 52)))
+        b.setIconSize(QSize(52, 52))
+        b.clicked.connect(lambda _=False, c=choice: self._pick_avatar(c))
+        self.avatar_buttons.append((choice, b))
+        if index is None:
+            self.av_row.addWidget(b)
+        else:
+            self.av_row.insertWidget(index, b)
+        return b
+
+    def _create_avatar(self):
+        """The wizard; the new avatar joins the row, chosen."""
+        from .avatars import AvatarChoice
+        from .wizard import AvatarWizard, slug
+        self._stop_camera()
+        made = AvatarWizard(self, camera=self.camera_index if not self.video_path else -1,
+                            name=self.name_edit.text() or "me").run()
+        if not made:
+            return
+        tracked, refiner = made
+        choice = AvatarChoice(slug(os.path.basename(os.path.dirname(tracked))), tracked, refiner,
+                              kind="personal")
+        from .avatars import _THUMBS
+        _THUMBS.pop(tracked, None)                  # a re-made avatar has a new face
+        for c, b in list(self.avatar_buttons):
+            if c.tracked and os.path.normcase(c.tracked) == os.path.normcase(tracked):
+                self.avatar_buttons.remove((c, b))
+                b.hide()
+                b.deleteLater()
+        self.avatars.append(choice)
+        self._add_avatar_button(choice, index=1)
+        self._pick_avatar(choice)
+
+    def _pick_avatar(self, choice):
+        """Appear as a pre-tracked avatar: no reference frames needed, and a
+        personal one brings its own refiner."""
+        from .avatars import thumbnail_bgr
+        self._stop_camera()
+        self.avatar_choice = choice
+        img = thumbnail_bgr(choice)
+        self.preview.image = to_qimage(img) if img is not None else None
+        self.preview.update()
+        for c, b in self.avatar_buttons:
+            b.setChecked(c == choice)
+        for _, b in self.example_buttons:
+            b.setChecked(False)
+        self._msg(f"You appear as '{choice.name}'"
+                  + (", drawn with its personal refiner" if choice.refiner else "")
+                  + ". Your camera still drives it.", th.GREEN)
+        self._refresh_thumbs()
+        self._refresh_state()
 
     # ── reference frames ─────────────────────────────────────────────────────
 
@@ -1294,13 +1033,16 @@ class LobbyDialog(QDialog):
             ok = os.path.isfile(p) and not QImage(p).isNull()
             (good if ok else bad).append(os.path.abspath(p))
         if not good:
-            self._msg("Could not read " + ", ".join(os.path.basename(b) for b in bad), RED)
+            self._msg("Could not read " + ", ".join(os.path.basename(b) for b in bad), th.RED)
             return False
+        self.avatar_choice = None                   # frames replace a chosen avatar
+        for _, b in self.avatar_buttons:
+            b.setChecked(False)
         self.reference_paths = good[:MAX_REFERENCES]
         self.preview.image = QImage(self.reference_paths[0])
         self.preview.update()
         note = f" · skipped {len(bad)} unreadable" if bad else ""
-        self._msg(self._summary() + note, AMBER if bad else MUTED)
+        self._msg(self._summary() + note, th.AMBER if bad else th.MUTED)
         for p, b in self.example_buttons:
             b.setChecked(self.reference_paths == [p])
         self._refresh_thumbs()
@@ -1319,7 +1061,7 @@ class LobbyDialog(QDialog):
     def _refresh_thumbs(self):
         """Show the current set, or the poses captured so far while capturing."""
         capturing = self.cam is not None
-        paths = self.session if capturing else self.reference_paths
+        paths = self.session if capturing else ([] if self.avatar_choice is not None else self.reference_paths)
         while self.thumb_row.count():
             item = self.thumb_row.takeAt(0)
             if item.widget() is not None:
@@ -1384,7 +1126,7 @@ class LobbyDialog(QDialog):
             self.cam = self._open_source()
         except Exception as exc:
             self.cam = None
-            self._msg(f"Camera unavailable: {exc}", RED)
+            self._msg(f"Camera unavailable: {exc}", th.RED)
             return
         self.session = []
         self.step = 0
@@ -1429,7 +1171,7 @@ class LobbyDialog(QDialog):
         paths = list(self.session)
         self._stop_camera()
         if self._set_references(paths):
-            self._msg(f"Captured {len(paths)} poses → {self.capture_dir}", GREEN)
+            self._msg(f"Captured {len(paths)} poses → {self.capture_dir}", th.GREEN)
 
     def _stop_camera(self):
         self._cam_timer.stop()
@@ -1487,7 +1229,7 @@ class LobbyDialog(QDialog):
         self.preview.countdown = None
         if frame is None:
             self._update_camera_buttons()
-            self._msg("No frame from the camera yet: try again.", RED)
+            self._msg("No frame from the camera yet: try again.", th.RED)
             return
         os.makedirs(self.capture_dir, exist_ok=True)
         key = ENROLL_STEPS[self.step][0]
@@ -1495,7 +1237,7 @@ class LobbyDialog(QDialog):
         ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
         if not ok:
             self._update_camera_buttons()
-            self._msg("Failed to encode the capture.", RED)
+            self._msg("Failed to encode the capture.", th.RED)
             return
         buf.tofile(path)                            # saved unmirrored, as the camera sees you
         self.session.append(path)
@@ -1563,7 +1305,7 @@ class LobbyDialog(QDialog):
             self.room_rows.append(row)
         if self.rooms_error:
             self.rooms_status.setText(
-                f"<span style='color:{RED}'>Server unreachable: {self.rooms_error}</span><br>"
+                f"<span style='color:{th.RED}'>Server unreachable: {self.rooms_error}</span><br>"
                 "Start it with:&nbsp; <code>python -m semface.app.signaling</code>")
         elif not live:
             self.rooms_status.setText("Checking…" if not self.rooms_server

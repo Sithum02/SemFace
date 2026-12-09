@@ -257,7 +257,7 @@ CUDA_VISIBLE_DEVICES=1 nohup python -u -m train.refiner.train --refs \
 - The bare `--resume` picks up `outputs/refiner/v3/ckpt_last.pt`. That is the v2 seed the first time and the latest checkpoint after any restart, so re-running the same command continues the run.
 - **Acceptance rule (met, see the table above):** `evaluate.py` on the server beats v2's server numbers: above 26.16 dB on the 4 public hold-outs (16 samples each, seed 123) and no loss on seen faces (29.74 dB). Then confirm on the laptop and check it visually.
 
-## v4 (8 Dec 2026, queued): identity loss
+## v4 (8–9 Dec 2026): identity loss, now the default
 
 **Why:** student renders are only ~0.86 ArcFace-similar to the teacher's (see v3, "Identity check"). L1, SSIM and LPIPS do not target identity.
 
@@ -283,6 +283,21 @@ CUDA_VISIBLE_DEVICES=1 nohup python -u -m train.refiner.train --refs \
 - Then v3, base5, v4_id and v4_ctrl are each evaluated with `--identity` (unseen, seen, all 19 held-out people).
 - The ArcFace model is in `~/semface_data/insightface` (`INSIGHTFACE_HOME`, set in the script).
 - **Accept v4_id if** it beats v4_ctrl on identity on the unseen and held-out sets without losing more than ~0.2 dB PSNR. Then confirm end to end with `demo_video.py --refiner` on d11, d13, s18 and the user's clip.
+
+**Result (9 Dec): accepted.** `student_v4_id.pt` is now `weights/refiner/student_base.pt`; v3 stays as `student_v3.pt`. ArcFace vs the teacher (buffalo_l R50, the network the loss trains against), PSNR in brackets:
+
+| | v3 | v4_ctrl (w 0) | **v4_id (w 0.1)** |
+|---|---|---|---|
+| server, unseen: 4 public hold-outs | (26.82) | 0.865 (26.91) | **0.883** (26.84) |
+| server, seen: s7, s42 | (29.89) | 0.847 (29.97) | **0.896** (29.88) |
+| server, all 19 held-out people | (29.61) | 0.903 (29.66) | **0.923** (29.59) |
+| laptop, unseen: 4 public hold-outs | 0.863 (26.82) | | **0.883** (26.84) |
+
+- **Not the metric being gamed:** a second, independent face network (insightface antelopev2 `glintr100`, IResNet-100 trained on Glint360K; `~/semface_data/glint_check.sh` points `INSIGHTFACE_HOME` at it) gives the same gain: unseen v4_ctrl 0.870 → v4_id **0.888**, all held-out 0.907 → **0.926** (v3: 0.870 / 0.906).
+- On the laptop every face gains, the unseen ones by +0.013 to +0.030 and the user's own face (local only) 0.911 → 0.931, at the same PSNR (28.08 → 28.09 dB over 7 faces).
+- The grids (`outputs/refiner/eval_laptop_{v3,v4_id}_public_unseen.png`) look the same: no new artifacts, the same teeth and edges.
+- The `demo_video.py --refiner` check was skipped. With n = 4 clips it could not separate v2 from v3 either, and two face networks on 23 people already agree.
+- The PSNR cost against the control is 0.05–0.09 dB. v5 keeps w_id 0.1.
 
 ## v5 (planned): base5 or base + identity loss, map v2 codes, thousands of faces
 

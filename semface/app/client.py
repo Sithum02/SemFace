@@ -28,6 +28,7 @@ to everyone in the room over the same reliable channel as the first.
 from __future__ import annotations
 
 import argparse
+import itertools
 import asyncio
 import logging
 import os
@@ -35,6 +36,7 @@ import queue
 import sys
 import threading
 import time
+import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Optional
@@ -45,11 +47,18 @@ from aiortc import RTCIceServer
 from semface.code.bundle import Bundler, datachannel_wire_bytes, to_legacy
 from semface.code.static_coder import load_tables as load_motion_tables
 
+from . import callview as cv
 from . import protocol as P
-from . import ui
+from . import theme, ui
 from .audio_relay import DEFAULT_SERVER, AudioRelay, lang_name
 from semface.code.calibration import NeutralCalibration
 
+from . import backgrounds
+from .recording import SELF as REC_SELF
+from .recording import CallRecorder, default_recording_path
+from .dsp import VoiceProcessor
+from .motion import NaturalMotion, NetworkSimulator
+from .expression import GAIN_RANGE, ExpressionShaper, IdleMotion
 from .codec import (RENDERERS, TRACKERS, ReceiverCodec, SenderCodec, calibration_from_images,
                     decode_reference_jpeg, encode_reference_image, load_reference_rgb,
                     load_tracked_avatar, make_renderer, make_tracker, normalize_tracked,
@@ -109,6 +118,68 @@ DEFAULT_BUNDLE_FORMAT = "R"
 # With --avatar (someone else's face as the reference) your neutral expression
 # is the median of your first this-many camera frames with a face (~1 s).
 CAMERA_CALIB_FRAMES = 25
+NEUTRAL_COUNTDOWN_S = 3.0    # "Reset neutral face" (N): time to relax before it measures
+
+# Reactions (E, or 1-6): a tiny ctrl message; the emoji floats up the sender's tile.
+REACTIONS = (("👍", "Thumbs up"), ("👏", "Applause"), ("😂", "Laugh"), ("❤️", "Love"),
+             ("😮", "Wow"), ("🎉", "Celebrate"))
+REACTION_SET = {e for e, _ in REACTIONS}
+SPEAKER_HOLD_S = 1.5         # the active speaker keeps the spotlight at least this long
+HISTORY_LEN = 60             # stats panel sparklines: one sample a second
+# The header's comparison: Zoom's published bandwidth for 1:1 720p HD video
+# (support.zoom.com, system requirements: 1.2 Mbps up/down).
+HD_VIDEO_KBPS = 1200.0
+IDLE_FPS = 15.0              # camera-off presence: idle motion renders at most this often
+SMOOTH_AUTO_MS = 14.0        # "Smooth motion: auto" draws between codes when a render takes less
+ROOM_POLL_S = 3.0            # green room: how often to ask the server who is in the room
+MUTED_TALK_S = 1.2           # speaking this long while muted shows a reminder
+
+
+class LevelMeter:
+    """A 0..1 activity level: rises at once, falls back with time constant
+    `release_s` when it is not fed (voice levels, mouth motion)."""
+
+    def __init__(self, release_s: float = 0.35):
+        self.release_s = release_s
+        self._v, self._t = 0.0, 0.0
+
+    def value(self, now: Optional[float] = None) -> float:
+        now = time.monotonic() if now is None else now
+        return self._v * float(np.exp(-max(0.0, now - self._t) / self.release_s))
+
+    def feed(self, x: float, now: Optional[float] = None):
+        now = time.monotonic() if now is None else now
+        cur = self.value(now)
+        self._v = float(x) if x > cur else 0.7 * cur + 0.3 * float(x)
+        self._t = now
+
+
+def voice_level(pcm: np.ndarray) -> float:
+    """Float PCM -> 0..1 loudness: -50 dBFS RMS and below is 0, -25 dBFS is 1."""
+    x = np.asarray(pcm, np.float32)
+    if x.size == 0:
+        return 0.0
+    if np.issubdtype(np.asarray(pcm).dtype, np.integer):
+        x = x / 32768.0
+    rms = float(np.sqrt(np.mean(x * x)) + 1e-9)
+    return float(np.clip((20 * np.log10(rms) + 50) / 25, 0.0, 1.0))
+
+
+_JAW = None
+
+
+def mouth_motion(prev: Optional[np.ndarray], blend: np.ndarray) -> float:
+    """0..1 "talking" from two consecutive codes, for faces without audio:
+    how much the jaw and lips moved between them."""
+    global _JAW
+    if _JAW is None:
+        from semface.code.channels import ARKIT_INDEX
+        _JAW = [ARKIT_INDEX[k] for k in ("jawOpen", "mouthFunnel", "mouthPucker", "mouthClose",
+                                          "mouthLowerDownLeft", "mouthLowerDownRight")]
+    if prev is None:
+        return 0.0
+    d = float(np.abs(np.asarray(blend)[_JAW] - np.asarray(prev)[_JAW]).sum())
+    return float(np.clip((d - 0.02) * 6.0, 0.0, 1.0))
 
 
 class CaptionTrack:
@@ -168,6 +239,29 @@ class RemoteState:
     # Their hello said they decode 'R' bundles with our tables. Until then
     # (and for older clients) they get 'Q'.
     motion_r: bool = False
+    # What they told us about themselves ('state' ctrl messages).
+    muted: bool = False
+    cam_off: bool = False
+    hand: bool = False
+    recording: bool = False
+    ref_images: Optional[list] = None     # their latest reference set, for a recording started later
+    reactions: "deque" = field(default_factory=lambda: deque(maxlen=8))   # (emoji, monotonic)
+    voice: LevelMeter = field(default_factory=LevelMeter)
+    mouth: LevelMeter = field(default_factory=LevelMeter)
+    prev_blend: Optional[np.ndarray] = None
+    bg: str = "none"                     # the studio background they chose (backgrounds.py)
+    idle: Optional[IdleMotion] = None    # camera-off presence, while it plays
+    idle_at: float = 0.0                 # perf_counter of the last idle render
+    voice_now: LevelMeter = field(default_factory=lambda: LevelMeter(release_s=0.08))  # syllable-fast
+    netsim: Optional[NetworkSimulator] = None   # "Simulate a bad network" on their incoming motion
+
+    def speaking(self) -> float:
+        """Voice activity when we hear them, else lip motion (no audio)."""
+        if self.muted:
+            return 0.0
+        if time.monotonic() - self.voice._t < 2.0:
+            return self.voice.value()
+        return self.mouth.value()
 
     def latency_median(self) -> Optional[float]:
         samples = list(self.latency_ms)
@@ -204,6 +298,65 @@ class ConferenceApp:
         self._ref_lock = threading.Lock()            # guards your own reference set
         self._ref_set_id = 1                         # set id of the reference being sent
         self._ref_changing = False
+
+        # In-call state (the dock) and what the window shows.
+        prefs = ui.load_prefs()
+        self.mic_muted = False
+        self.cam_paused = False
+        self.hand_raised = False
+        self.recording = False
+        self.recorder: Optional[CallRecorder] = None   # set while this side records the call
+        self.captions_on = True
+        self.show_stats = False
+        self.layout = prefs.get("layout", "grid") if prefs.get("layout") in cv.LAYOUTS else "grid"
+        self.pinned: Optional[str] = None
+        self._speaker: Optional[str] = None          # peer id in the spotlight, and since when
+        self._speaker_since = 0.0
+        self._my_reactions: deque = deque(maxlen=8)
+        self._my_voice = LevelMeter()
+        self._my_mouth = LevelMeter()
+        self._my_prev_blend: Optional[np.ndarray] = None
+        self._neutral_at: Optional[float] = None     # reset neutral face: measuring starts then
+        self._joined_at: Optional[float] = None
+        self._history: dict = {}                     # stats panel series, one sample a second
+        self._history_t = 0.0
+        self._source_lock = threading.Lock()
+        self._pending_prefs: dict = {}
+        # Chat and the transcript (the side panel).
+        self.chat: list = []                         # dicts: who, name, text, translated, lang, t, mine
+        self.transcript: dict = {}                   # (peer id, utterance) -> [t, name, text]
+        self.panel = ""                              # "" | "chat" | "transcript"
+        self._panel_version = 0
+        self._chat_unread = 0
+        self._seq = itertools.count()               # orders entries made in the same clock tick
+        # The green room: the window opens before joining (your face, devices,
+        # who is already in the room); the network starts on "Join now".
+        self.joined = False
+        self._net_thread: Optional[threading.Thread] = None
+        self._room_people: Optional[list] = None    # names in the room; None = not known yet
+        self._room_error = ""
+        # Settings (the gear): saved between calls.
+        self._mic_level = LevelMeter(release_s=0.25)  # raw input, muted or not (settings meter)
+        self._muted_talk_since: Optional[float] = None
+        self._muted_hint_t = 0.0
+        self.sounds_on = bool(prefs.get("sounds", True))
+        self.smooth_mode = prefs.get("smooth", "auto") if prefs.get("smooth") in ("auto", "on", "off") else "auto"
+        self.idle_presence = bool(prefs.get("idle_presence", True))
+        self.background = (prefs.get("background", "none") if prefs.get("background") in backgrounds.BACKGROUNDS
+                           else "none")
+        # Echo cancellation and noise suppression on the mic (dsp.py): the
+        # command line wins, else the saved setting, else on.
+        aec, ns = getattr(args, "aec", None), getattr(args, "noise_suppression", None)
+        self.aec_on = bool(prefs.get("aec", True)) if aec is None else bool(aec)
+        self.ns_on = bool(prefs.get("noise_suppression", True)) if ns is None else bool(ns)
+        self.dsp: Optional[VoiceProcessor] = None
+        # Natural motion (motion.py): faces always move like real heads. The
+        # command line wins, else the saved setting, else on.
+        nm = getattr(args, "natural_motion", None)
+        self.natural_motion = bool(prefs.get("natural_motion", True)) if nm is None else bool(nm)
+        self.netsim_on = bool(getattr(args, "netsim", False))      # a demo: never saved
+        self.shaper = ExpressionShaper(gain=float(prefs.get("expressiveness", 100)) / 100.0,
+                                       eye_contact=bool(prefs.get("eye_contact", True)))
 
         self.ice_servers = _ice_servers(args)
         restrict_host_candidates(args.ice_ip)
@@ -267,6 +420,7 @@ class ConferenceApp:
         if self.source is not None:
             print(f"  tracker: {args.tracker}")
             self.sender: Optional[SenderCodec] = SenderCodec(make_tracker(args.tracker))
+            self.sender.shaper = self.shaper
             if self.tracked_avatar is not None and args.avatar:
                 # The reference is someone else's face: your own neutral can
                 # only come from your camera.
@@ -289,8 +443,10 @@ class ConferenceApp:
         if args.preview_self and self.source is not None:
             print("  building self-preview avatar …")
             self._build_self_codec()
-        self.self_slot = LatestSlot()                # ("ok" | "noface", camera frame BGR)
-        self.self_view = "avatar"                    # which one fills the tile: avatar | camera
+        self.self_slot = LatestSlot()                # ("ok" | "noface" | "paused", camera frame BGR)
+        self._self_idle: Optional[IdleMotion] = None
+        # Your tile: your avatar as the others see it, or just your camera.
+        self.self_view = "avatar" if self.self_preview else "camera"
 
         # Audio: Opus through the relay server (audio_relay.py). Built now so a
         # missing Opus library fails at start; connects once signaling has
@@ -361,7 +517,7 @@ class ConferenceApp:
     def _maybe_calibrate_on_camera(self) -> None:
         """Collect raw expression from the first face frames; once there are
         enough, make their median the neutral (capture thread)."""
-        code = self.sender.last_code
+        code = self.sender.last_raw
         if code is None or code.no_face:
             return
         self._calib_frames.append(code.blend.copy())
@@ -369,11 +525,33 @@ class ConferenceApp:
             self.sender.calibration = NeutralCalibration.from_frames(np.stack(self._calib_frames))
             self._calib_frames = None
             self.sender.request_keyframe()
-            self._notices.put("Neutral face calibrated from your camera")
+            self._notices.put("Neutral face set from your camera")
             print("  neutral calibration: done (from the camera)")
 
+    def reset_neutral(self):
+        """N: measure your relaxed face again from the camera, after a short
+        countdown shown on your tile (any thread)."""
+        if self.sender is None or self.source is None or self.cam_paused:
+            self._notices.put("Needs your camera on")
+            return
+        if self._calib_frames is not None or self._neutral_at is not None:
+            return
+        self._neutral_at = time.monotonic() + NEUTRAL_COUNTDOWN_S
+
+    def _neutral_overlay(self) -> tuple[str, str]:
+        """(message, big text) for your tile while the neutral face is reset."""
+        if self._neutral_at is not None:
+            left = self._neutral_at - time.monotonic()
+            return "Relax your face and look at the screen", str(max(1, int(np.ceil(left))))
+        if self._calib_frames is not None:
+            return "Hold still: measuring your neutral face", ""
+        return "", ""
+
     def _new_codec(self) -> ReceiverCodec:
-        return ReceiverCodec(self.renderer, render_lock=self.render_lock)
+        codec = ReceiverCodec(self.renderer, render_lock=self.render_lock)
+        if self.natural_motion:
+            codec.motion = NaturalMotion()
+        return codec
 
     # ── threads ──────────────────────────────────────────────────────────────
 
@@ -381,25 +559,49 @@ class ConferenceApp:
         for target in (self._capture_loop, self._render_loop):
             threading.Thread(target=target, daemon=True).start()
         if self.relay is not None:
+            self.speaker.on_played = self._on_played
             self.speaker.start()
             rate = probe_input_rate(self.args.input_device)
             self.relay.mic_rate = rate
+            self.dsp = VoiceProcessor(rate, SAMPLE_RATE, aec=self.aec_on, ns=self.ns_on)
             self.mic = MicReader(
                 self._on_mic_chunk,
                 chunk_samples=int(rate * MIC_CHUNK_MS / 1000),
                 device=self.args.input_device, sample_rate=rate)
             self.mic.start()
             print(f"  mic: {self.mic.name} @ {self.mic.sample_rate} Hz, "
-                  f"{MIC_CHUNK_MS} ms chunks")
+                  f"{MIC_CHUNK_MS} ms chunks, echo cancellation {'on' if self.aec_on else 'off'}, "
+                  f"noise suppression {'on' if self.ns_on else 'off'}")
+
+    def _on_played(self, block: np.ndarray):
+        """Speaker thread: what was just played, for the echo canceller."""
+        dsp = self.dsp
+        if dsp is not None:
+            dsp.far(block)
 
     def _capture_loop(self):
         """Camera / video -> tracker -> SemanticCode packet -> every peer."""
         if self.source is None or self.sender is None:
             return
         pacer = FramePacer(self.args.fps)           # every new frame, at most --fps a second
-        stamped = getattr(self.source, "read_stamped", None)
         while self.running:
-            frame_id = getattr(self.source, "frame_id", None)
+            if self.cam_paused:
+                # Camera off: nothing is tracked or sent. Peers see your avatar idle.
+                late = self.bundler.flush()
+                if late:
+                    self._send_message(late)
+                self.self_slot.put(("paused", None))
+                time.sleep(0.05)
+                continue
+            source = self.source
+            if source is None:                      # being reopened after a pause
+                time.sleep(0.05)
+                continue
+            if self._neutral_at is not None and time.monotonic() >= self._neutral_at:
+                self._neutral_at = None
+                self._calib_frames = []             # measured from the next frames
+            stamped = getattr(source, "read_stamped", None)
+            frame_id = getattr(source, "frame_id", None)
             now = time.perf_counter()
             wait = pacer.wait_s(frame_id, now)
             if wait > 0:
@@ -408,7 +610,7 @@ class ConferenceApp:
             if stamped is not None:
                 frame, t_frame, frame_id = stamped()  # frame and id read together
             else:
-                frame, t_frame = self.source.read(), None
+                frame, t_frame = source.read(), None
             if frame is None:
                 continue
             pacer.taken(frame_id, now)
@@ -430,6 +632,10 @@ class ConferenceApp:
             self._track_ms = (time.perf_counter() - t0) * 1000
             if self._calib_frames is not None:
                 self._maybe_calibrate_on_camera()
+            code = self.sender.last_code
+            if code is not None and not code.no_face:
+                self._my_mouth.feed(mouth_motion(self._my_prev_blend, code.blend))
+                self._my_prev_blend = code.blend
             self.self_slot.put(("ok" if self.sender.face_present else "noface", frame))
             if self.capture_hook is not None:
                 self.capture_hook(frame, cap_t_ms, payload)
@@ -453,6 +659,9 @@ class ConferenceApp:
         self._broadcast_motion(message)
 
     def _broadcast_motion(self, payload: bytes):
+        rec = self.recorder
+        if rec is not None:
+            rec.motion(REC_SELF, payload)           # as made, not the per-peer re-coded copy
         if self.loop is None:
             return
         legacy = None
@@ -469,9 +678,36 @@ class ConferenceApp:
         # The callback fires once the whole block has been captured, so "now"
         # is the *end* of the window. The wire timestamp marks the first sample
         # instead, which is the one the far side hears first.
+        dsp = self.dsp
+        dsp_ms = 0.0
+        if dsp is not None:
+            # Before everything else, muted too (it keeps tracking the room),
+            # so neither the meter nor the "you're muted" hint hears the echo.
+            pcm = dsp.process(pcm)
+            dsp_ms = dsp.latency_ms                 # the output lags the mic by this
+        level = voice_level(pcm)
+        self._mic_level.feed(level)
+        if self.mic_muted:
+            # nothing leaves this machine; but say so if you seem to be talking
+            now = time.monotonic()
+            if level > 0.45:
+                if self._muted_talk_since is None:
+                    self._muted_talk_since = now
+                elif now - self._muted_talk_since > MUTED_TALK_S and now - self._muted_hint_t > 20.0:
+                    self._muted_hint_t = now
+                    self._notices.put("You're muted. Press M to talk")
+            else:
+                self._muted_talk_since = None
+            return
+        if not self.joined:
+            return
+        self._my_voice.feed(level)
         span_ms = pcm.size / self.mic.sample_rate * 1000
-        t_ms = int(capture_clock_ms() - span_ms) & _MASK
+        t_ms = int(capture_clock_ms() - span_ms - dsp_ms) & _MASK
         self.relay.send_mic(pcm, t_ms)              # encodes + hands off; never blocks
+        rec = self.recorder
+        if rec is not None:
+            rec.audio(REC_SELF, pcm, self.mic.sample_rate, t_ms=t_ms)
 
     def _on_voice(self, peer_id: str, t_ms: int, pcm: np.ndarray, translated: bool):
         """A decoded voice packet from the server (event-loop thread).
@@ -494,6 +730,12 @@ class ConferenceApp:
             # first; the device's own buffering sits behind that again.
             delay_ms = self.speaker.backlog_ms(peer_id) + self.speaker.output_latency_ms
             remote.av_sync.note_audio_push(t_ms, delay_ms)
+            level = voice_level(pcm)
+            remote.voice.feed(level)
+            remote.voice_now.feed(level)
+            rec = self.recorder
+            if rec is not None:
+                rec.audio(peer_id, pcm, SAMPLE_RATE, t_ms=t_ms)
         self.speaker.push(peer_id, pcm, cap_s=VOICE_BUFFER_S if translated else None)
 
     def _on_mouth(self, peer_id: str, packet: bytes):
@@ -501,6 +743,9 @@ class ConferenceApp:
         remote = self.remotes.get(peer_id)
         if remote is not None and remote.codec.on_mouth(packet):
             remote.mouth_rx.add(len(packet))
+            rec = self.recorder
+            if rec is not None:
+                rec.mouth(peer_id, packet)
 
     def _on_voice_rx(self, peer_id: str, nbytes: int):
         peer = self.peers.get(peer_id)
@@ -511,6 +756,12 @@ class ConferenceApp:
         remote = self.remotes.get(peer_id)
         if remote is not None:
             remote.captions.update(utterance, text)
+            entry = self.transcript.get((peer_id, utterance))
+            if entry is None:
+                self.transcript[(peer_id, utterance)] = [time.time(), remote.name, text, next(self._seq)]
+            else:
+                entry[2] = text                     # the utterance so far, growing
+            self._panel_version += 1
 
     def _render_loop(self):
         """Round-robins the renderer across every peer with something new.
@@ -533,6 +784,17 @@ class ConferenceApp:
                 now = time.perf_counter()
                 if now - last_render.get(remote.peer_id, 0.0) < min_period:
                     continue
+                sim = remote.netsim
+                if sim is not None:
+                    released = sim.poll()
+                    if released and self.loop is not None:
+                        self.loop.call_soon_threadsafe(self._deliver_motion, remote.peer_id, released)
+                if remote.cam_off and self.idle_presence and codec.motion is None:
+                    if self._render_idle(remote, now):
+                        work = True
+                    continue
+                remote.idle = None
+                codec.interpolate = self._smooth_for(remote)
                 # Audio is the master clock when there is any; otherwise the
                 # codes play out at their capture cadence (bundles included).
                 audio = remote.av_sync.playhead_t_ms()
@@ -540,7 +802,8 @@ class ConferenceApp:
                 aim, slack = render_aim(audio, video, remote.render_ms,
                                         codec.playout.frame_ms, AV_SYNC_SLACK_MS)
                 try:
-                    frame = codec.frame_for(aim, slack, only_if_changed=True)
+                    frame = codec.frame_for(aim, slack, only_if_changed=True, now=now,
+                                            cam_off=remote.cam_off, voice=remote.voice_now.value())
                 except Exception as exc:
                     log.warning("[%s] render failed: %s", remote.name, exc)
                     continue
@@ -551,7 +814,11 @@ class ConferenceApp:
                 remote.render_ms = (time.perf_counter() - now) * 1000
                 remote.renders.add(0)
                 code = codec.last_code
-                latency = remote.clock.age_ms(code.t_ms) if code is not None else None
+                if code is not None and not code.no_face:
+                    remote.mouth.feed(mouth_motion(remote.prev_blend, code.blend))
+                    remote.prev_blend = code.blend
+                following = codec.motion is None or codec.motion.mode in ("live", "glide")
+                latency = remote.clock.age_ms(code.t_ms) if code is not None and following else None
                 if latency is not None:
                     remote.latency_ms.append(latency)
                 if self.frame_hook is not None:
@@ -560,7 +827,7 @@ class ConferenceApp:
                 # Read again now the frame is on screen: this is the error a
                 # viewer sees, not the one we aimed for.
                 shown = remote.av_sync.playhead_t_ms()
-                if shown is not None and code is not None:
+                if shown is not None and code is not None and following:
                     remote.sync_drift_ms = P.diff_t_ms(code.t_ms, int(shown))
             # Your own avatar takes a turn only after everyone else's: on a GPU
             # that manages ~10 renders/s it would otherwise halve the rate of
@@ -569,6 +836,28 @@ class ConferenceApp:
                 work = True
             if not work:
                 time.sleep(0.003)
+
+    def _smooth_for(self, remote: RemoteState) -> bool:
+        """Draw in-between frames for this face? "auto": only while its renders
+        are fast enough to spare the GPU time (e.g. the 4060's wide refiner)."""
+        if self.smooth_mode != "auto":
+            return self.smooth_mode == "on"
+        return 0.0 < remote.render_ms < SMOOTH_AUTO_MS and len(self.remotes) <= 2
+
+    def _render_idle(self, remote: RemoteState, now: float) -> bool:
+        """Camera off: breathe, blink and sway a little instead of freezing."""
+        if now - remote.idle_at < 1.0 / IDLE_FPS:
+            return False
+        if remote.idle is None:
+            remote.idle = IdleMotion(seed=sum(map(ord, remote.peer_id)))
+        try:
+            remote.codec.render_code(remote.idle.code(now))
+        except Exception as exc:
+            log.debug("[%s] idle render failed: %s", remote.name, exc)
+            return False
+        remote.idle_at = now
+        remote.renders.add(0)
+        return True
 
     def _render_self(self, last_render: dict, min_period: float,
                      others_waiting: bool = False) -> bool:
@@ -591,8 +880,23 @@ class ConferenceApp:
                          3 * self._self_render_ms / 1000)
         if now - last_render.get("", 0.0) < period:
             return False
+        if self.cam_paused and self.idle_presence and codec.motion is None:
+            # what the others see while your camera is off
+            if now - last_render.get("", 0.0) < 1.0 / IDLE_FPS:
+                return False
+            if self._self_idle is None:
+                self._self_idle = IdleMotion(seed=7)
+            try:
+                codec.render_code(self._self_idle.code(now))
+            except Exception as exc:
+                log.debug("self idle render failed: %s", exc)
+                return False
+            last_render[""] = now
+            return True
+        self._self_idle = None
         try:
-            frame = codec.frame_for(None, only_if_changed=True)
+            frame = codec.frame_for(None, only_if_changed=True, now=now, cam_off=self.cam_paused,
+                                    voice=0.0 if self.mic_muted else self._my_voice.value())
         except Exception as exc:
             log.debug("self render failed: %s", exc)
             return False
@@ -612,6 +916,7 @@ class ConferenceApp:
         try:
             with self._ref_lock:
                 codec = self._new_codec()
+                codec.background = backgrounds.make(self.background)     # yours, as the others draw it
                 codec.set_reference(self.reference_rgb, tracked=self.tracked_avatar,
                                     refiner=self.my_refiner)
                 self.self_codec = codec
@@ -687,11 +992,56 @@ class ConferenceApp:
         finally:
             self._ref_changing = False
 
+    def change_avatar(self, tracked_path: str, refiner_path: Optional[str] = None):
+        """Switch to a pre-tracked avatar mid-call: one of your personal ones
+        (with its own refiner) or any tracked face. Your neutral face stays."""
+        if self._ref_changing:
+            self._notices.put("Still preparing the previous avatar…")
+            return
+        self._ref_changing = True
+        self._notices.put("Switching avatar…")
+        threading.Thread(target=self._change_avatar, args=(tracked_path, refiner_path),
+                         daemon=True).start()
+
+    def _change_avatar(self, tracked_path: str, refiner_path: Optional[str]):
+        try:
+            tracked = load_tracked_avatar(tracked_path)
+            refiner = None
+            if refiner_path and os.path.exists(refiner_path):
+                from semface.render.fast_refiner import load_student, to_bytes
+                refiner = to_bytes(load_student(refiner_path))
+            with self._ref_lock:
+                self.tracked_avatar, self.my_refiner = tracked, refiner
+                self.reference_rgb = [tracked["image"]]
+                self.args.avatar, self.args.my_refiner = tracked_path, refiner_path
+                jpegs = self._encode_references(self.reference_rgb)
+                if self.self_codec is not None:
+                    self.self_codec.set_reference(self.reference_rgb, tracked=tracked, refiner=refiner)
+                if self.loop is not None:
+                    self.loop.call_soon_threadsafe(self._publish_reference, jpegs)
+                else:
+                    self.reference_jpegs = jpegs
+            if self.sender is not None:
+                self.sender.request_keyframe()
+        except Exception as exc:
+            log.warning("could not switch to the avatar %s: %s", tracked_path, exc)
+            self._notices.put(f"Couldn't switch avatar: {exc}")
+        else:
+            name = os.path.basename(os.path.dirname(tracked_path)) \
+                if os.path.basename(tracked_path) == "avatar.pt" else os.path.basename(tracked_path)
+            print(f"  avatar: {tracked_path}" + (" with its personal refiner" if refiner else ""))
+            self._notices.put(f"You now appear as {name}" + (" (personal refiner)" if refiner else ""))
+        finally:
+            self._ref_changing = False
+
     def _publish_reference(self, jpegs: list):
         """Event-loop thread: make `jpegs` the reference set and send it to the
         room. Anyone whose channels are not open yet gets it from `_greet`."""
         self.reference_jpegs = jpegs
         self._ref_set_id = (self._ref_set_id + 1) & 0xFF
+        rec = self.recorder
+        if rec is not None:
+            rec.reference(REC_SELF, jpegs)
         for peer in list(self.peers.values()):
             _swallow(peer.send_reference, self._ref_set_id, jpegs)
 
@@ -724,14 +1074,22 @@ class ConferenceApp:
             r = self.remotes.get(pid)
             if r is None:
                 return
-            if r.codec.on_message(data):            # a packet or a bundle
-                r.last_motion_at = time.perf_counter()
+            if self.netsim_on:
+                if r.netsim is None:
+                    r.netsim = NetworkSimulator()
+                self._deliver_motion(pid, r.netsim.push(data))
+            else:
+                self._deliver_motion(pid, [data])
 
         def on_reference(pid, images):
             r = self.remotes.get(pid)
             if r is None:
                 return
             r.ref_serial += 1
+            r.ref_images = images
+            rec = self.recorder
+            if rec is not None:
+                rec.reference(pid, images)
             r.status = f"building avatar from {len(images)} frames…"
             threading.Thread(target=self._build_avatar, args=(r, images, r.ref_serial),
                              daemon=True).start()
@@ -747,11 +1105,36 @@ class ConferenceApp:
                 r.clock.on_pong(msg)
             elif kind == "hello":
                 r.name = msg.get("name", r.name)
+                rec = self.recorder
+                if rec is not None:
+                    rec.participant(pid, r.name)
                 formats = msg.get("motion_formats") or []
                 r.motion_r = ("R" in formats and self._motion_tag is not None
                               and msg.get("motion_tables") == self._motion_tag)
                 log.info("[%s] hello (%s, renderer %s, bundle %s)", r.name, msg.get("client", "?"),
                          msg.get("renderer", "?"), msg.get("bundle", 1))
+            elif kind == "state":
+                was_hand = r.hand
+                r.muted = bool(msg.get("muted", r.muted))
+                r.cam_off = bool(msg.get("cam_off", r.cam_off))
+                r.hand = bool(msg.get("hand", r.hand))
+                was_rec, r.recording = r.recording, bool(msg.get("recording", r.recording))
+                bg = msg.get("bg", r.bg)
+                if bg != r.bg and bg in backgrounds.BACKGROUNDS:
+                    r.bg = bg                       # drawn behind their face from now on
+                    threading.Thread(target=r.codec.set_background, args=(backgrounds.make(bg),),
+                                     daemon=True).start()
+                if r.hand and not was_hand:
+                    self._notices.put(f"{r.name} raised their hand")
+                    self._chime("hand")
+                if r.recording and not was_rec:
+                    self._notices.put(f"{r.name} started recording the call")
+            elif kind == "chat":
+                self._receive_chat(r, msg)
+            elif kind == "react":
+                emoji = str(msg.get("emoji", ""))[:8]
+                if emoji in REACTION_SET:
+                    r.reactions.append((emoji, time.monotonic()))
             elif kind == "bye":
                 r.status = "left"
 
@@ -802,6 +1185,7 @@ class ConferenceApp:
                         "motion_formats": ["S", "Q"] + (["R"] if self._motion_tag is not None else []),
                         "motion_tables": self._motion_tag,
                         "audio": "opus-relay", "bundle": self.args.bundle})
+        peer.send_ctrl(self._state_msg())
         peer.send_reference(self._ref_set_id, self.reference_jpegs)
         if self.sender is not None:
             self.sender.request_keyframe()          # the newcomer starts from a keyframe
@@ -817,6 +1201,9 @@ class ConferenceApp:
                           relay_after_s=None if transport == "direct" else RELAY_AFTER_S)
         self.peers[peer_id] = peer
         self._attach_handlers(peer)
+        rec = self.recorder
+        if rec is not None:
+            rec.participant(peer_id, name)
         if transport == "relay":
             await peer.use_relay()
         elif is_offerer:
@@ -825,7 +1212,10 @@ class ConferenceApp:
 
     async def _remove_peer(self, peer_id: str):
         peer = self.peers.pop(peer_id, None)
-        self.remotes.pop(peer_id, None)
+        if self.remotes.pop(peer_id, None) is not None:
+            rec = self.recorder
+            if rec is not None:
+                rec.left(peer_id)
         if self.speaker is not None:
             self.speaker.drop(peer_id)
         if peer is not None:
@@ -850,11 +1240,17 @@ class ConferenceApp:
 
         async def on_peer_joined(p):
             print(f"{p['name']} joined")
+            self._notices.put(f"{p['name']} joined")
+            self._chime("join")
             await self._add_peer(p["id"], p["name"], is_offerer=False)
 
         async def on_peer_left(pid):
             name = self.remotes[pid].name if pid in self.remotes else pid
             print(f"{name} left")
+            self._notices.put(f"{name} left")
+            self._chime("leave")
+            if self.pinned == pid:
+                self.pinned = None
             await self._remove_peer(pid)
 
         async def on_signal(src, data):
@@ -863,10 +1259,38 @@ class ConferenceApp:
                 peer = await self._add_peer(src, src, is_offerer=False)
             await peer.handle_signal(data)
 
+        async def on_reconnecting():
+            self._notices.put("Lost the connection to the server: reconnecting…")
+
+        async def on_rejoined(resumed: bool, peers: list):
+            present = {p["id"]: p["name"] for p in peers}
+            if resumed:
+                # Same id: the calls carried on peer to peer. Catch up on who
+                # left or came while we were away (newcomers were told to wait
+                # for our offer).
+                for pid in [pid for pid in self.peers if pid not in present]:
+                    await self._remove_peer(pid)
+                for pid, name in present.items():
+                    if pid not in self.peers:
+                        await self._add_peer(pid, name, is_offerer=True)
+                self._send_state()
+                self._notices.put("Reconnected")
+                return
+            # A new id (the server restarted, or we were away too long): join afresh.
+            for pid in list(self.peers):
+                await self._remove_peer(pid)
+            if self.relay is not None and self.relay.loop is not None:
+                self.relay.rejoin(self.signaling.peer_id)
+            for pid, name in present.items():
+                await self._add_peer(pid, name, is_offerer=True)
+            self._notices.put(f"Rejoined '{self.args.room}'")
+
         self.signaling.on_peers = on_peers
         self.signaling.on_peer_joined = on_peer_joined
         self.signaling.on_peer_left = on_peer_left
         self.signaling.on_signal = on_signal
+        self.signaling.on_reconnecting = on_reconnecting
+        self.signaling.on_rejoined = on_rejoined
 
         await self.signaling.connect()
         runner = asyncio.create_task(self.signaling.run())
@@ -887,59 +1311,717 @@ class ConferenceApp:
             await self._remove_peer(pid)
         await self.signaling.close()
 
+    # ── in-call actions (any thread) ─────────────────────────────────────────
+
+    def join(self):
+        """Leave the green room: connect to signaling and the room."""
+        if self.joined:
+            return
+        self.joined = True
+        self._joined_at = time.monotonic()
+        record = getattr(self.args, "record", None)
+        if record:
+            self.start_recording(None if record == "auto" else record)
+        self._net_thread = threading.Thread(target=lambda: asyncio.run(self._async_main()), daemon=True)
+        self._net_thread.start()
+
+    def _watch_room(self):
+        """Green room: ask the signaling server who is in the room, every few
+        seconds, until you join."""
+        import json
+        import urllib.request
+        url = ui.rooms_url(self.args.signaling)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # it's on the LAN
+        while self.running and not self.joined:
+            try:
+                with opener.open(url, timeout=2.0) as r:
+                    rooms = json.loads(r.read().decode("utf-8"))
+                people = rooms.get(self.args.room, []) if isinstance(rooms, dict) else []
+                self._room_people = [str(p.get("name", "?")) for p in people if isinstance(p, dict)]
+                self._room_error = ""
+            except Exception as exc:
+                self._room_error = str(exc) or "unreachable"
+            for _ in range(int(ROOM_POLL_S / 0.1)):
+                if not self.running or self.joined:
+                    return
+                time.sleep(0.1)
+
+    def _waiting_text(self) -> str:
+        if self._room_error:
+            return "Can't reach the signaling server yet. You can still join and wait there."
+        people = self._room_people
+        if people is None:
+            return f"Checking who is in '{self.args.room}'…"
+        if not people:
+            return f"No one else is in '{self.args.room}' yet"
+        if len(people) == 1:
+            return f"{people[0]} is in the call"
+        if len(people) == 2:
+            return f"{people[0]} and {people[1]} are in the call"
+        return f"{people[0]}, {people[1]} and {len(people) - 2} more are in the call"
+
+    def set_camera(self, index: int):
+        """Settings: use another webcam (opened first, then swapped in)."""
+        if self.args.video or self.sender is None or index == self.args.camera:
+            return
+        self.args.camera = int(index)
+        if self.cam_paused:
+            self._notices.put("Camera changed: it starts when you turn the camera on")
+            return
+
+        def swap():
+            try:
+                src = CameraReader(int(index), self.args.width, self.args.height, fps=self.args.camera_fps,
+                                   backend=self.args.camera_backend)
+            except Exception as exc:
+                self._notices.put(f"Couldn't open that camera: {exc}")
+                return
+            with self._source_lock:
+                old, self.source = self.source, src
+            if old is not None:
+                old.close()
+            if self.sender is not None:
+                self.sender.request_keyframe()
+            self._notices.put(f"Camera: {src.name}")
+        threading.Thread(target=swap, daemon=True).start()
+
+    def set_mic(self, device: Optional[int]):
+        """Settings: another microphone."""
+        if self.relay is None:
+            return
+        try:
+            rate = probe_input_rate(device)
+            mic = MicReader(self._on_mic_chunk, chunk_samples=int(rate * MIC_CHUNK_MS / 1000),
+                            device=device, sample_rate=rate)
+        except Exception as exc:
+            self._notices.put(f"Couldn't open that microphone: {exc}")
+            return
+        old, self.mic = self.mic, None
+        if old is not None:
+            old.close()
+        self.relay.set_mic_rate(rate)
+        self.dsp = VoiceProcessor(rate, SAMPLE_RATE, aec=self.aec_on, ns=self.ns_on)   # a new echo path
+        self.mic = mic
+        mic.start()
+        self.args.input_device = device
+        self._notices.put(f"Microphone: {mic.name}")
+
+    def set_speaker(self, device: Optional[int]):
+        """Settings: another speaker or headset."""
+        if self.speaker is None:
+            return
+        try:
+            spk = SpeakerMixer(SAMPLE_RATE, device=device)
+            spk.on_played = self._on_played
+            spk.start()
+        except Exception as exc:
+            self._notices.put(f"Couldn't open that speaker: {exc}")
+            return
+        old, self.speaker = self.speaker, spk
+        old.close()
+        self.args.output_device = device
+        self._notices.put("Speaker changed")
+
+    def _settings_fields(self) -> list:
+        from .settings import Field as F, audio_devices, camera_devices
+        fields = []
+        if self.args.video:
+            fields.append(F("cam_note", f"Playing {os.path.basename(self.args.video)} instead of a camera.",
+                            "note", section="Camera"))
+        elif self.sender is not None:
+            fields.append(F("camera", "Camera", "choice", self.args.camera,
+                            tuple(camera_devices(self.args.camera)), section="Camera"))
+        else:
+            fields.append(F("cam_note", "No camera in this call (listen-only).", "note", section="Camera"))
+        if self.relay is not None:
+            fields += [F("mic", "Microphone", "choice", self.args.input_device,
+                         tuple(audio_devices("input")), section="Audio"),
+                       F("mic_level", "Input level", "meter",
+                         hint="Speak normally: the bar should reach about halfway."
+                         + ("  You are muted: nothing is sent." if self.mic_muted else ""), section="Audio"),
+                       F("speaker", "Speaker", "choice", self.args.output_device,
+                         tuple(audio_devices("output")), section="Audio"),
+                       F("test_sound", "Test", "button", "Play test sound", section="Audio"),
+                       F("aec", "Echo cancellation", "check", self.aec_on,
+                         hint="Stops the others hearing themselves through your speakers. "
+                              "You can turn it off when you wear headphones.", section="Audio"),
+                       F("noise_suppression", "Noise suppression", "check", self.ns_on,
+                         hint="Turns down steady background noise like fans and hum.", section="Audio")]
+        else:
+            fields.append(F("audio_note", "Audio is off in this call (start it with -Audio or -Relay).", "note",
+                            section="Audio"))
+        if self.sender is not None:
+            lo, hi = (int(round(x * 100)) for x in GAIN_RANGE)
+            fields += [F("expressiveness", "Expressiveness", "slider", int(round(self.shaper.gain * 100)),
+                         lo=lo, hi=hi, unit="%",
+                         hint="How strongly your expressions show on your avatar; 100% is as tracked.",
+                         section="Your avatar"),
+                       F("background", "Background", "choice", self.background,
+                         tuple((n, backgrounds.label(n)) for n in backgrounds.names()),
+                         hint="Everyone sees you in front of it; only its name is sent.",
+                         section="Your avatar"),
+                       F("eye_contact", "Eye contact: keep my gaze on the people I talk to", "check",
+                         self.shaper.eye_contact,
+                         hint="Holds the small eye movements of reading the screen on the viewer; "
+                              "looking away still shows.", section="Your avatar")]
+        fields += [F("theme", "Theme", "choice", theme.NAME, tuple(theme.NAMES.items()), section="Display"),
+                   F("smooth", "Smooth motion", "choice", self.smooth_mode,
+                     (("auto", "Auto: on when the GPU has time"), ("on", "On: up to 60 fps"),
+                      ("off", "Off: received frames only")),
+                     hint="Draws in-between frames of the people you see.", section="Display"),
+                   F("natural_motion", "Natural motion", "check", self.natural_motion,
+                     hint="Faces always move like real heads: gaps, lag and lost faces are bridged smoothly "
+                          "(about 30 ms later). Off: frames are shown exactly as they arrive.",
+                     section="Display"),
+                   F("idle_presence", "Keep faces alive when a camera is off (blinks, breathing)", "check",
+                     self.idle_presence, section="Display"),
+                   F("sounds", "Play a sound when people join, leave or raise a hand", "check",
+                     self.sounds_on, section="Display")]
+        if self.joined:
+            fields.append(F("netsim", "Simulate a bad network (demo)", "check", self.netsim_on,
+                            hint="Drops 20 % of the motion you receive and adds 0.3–0.6 s stalls, to show "
+                                 "Natural motion on and off. Not saved.", section="Demo"))
+        return fields
+
+    def _on_setting(self, key: str, value):
+        if key == "camera":
+            self.set_camera(int(value))
+        elif key == "mic":
+            self.set_mic(value)
+        elif key == "speaker":
+            self.set_speaker(value)
+        elif key == "test_sound":
+            self._chime("test", force=True)
+        elif key in ("aec", "noise_suppression"):
+            on = bool(value)
+            if key == "aec":
+                self.aec_on = on
+            else:
+                self.ns_on = on
+            dsp = self.dsp
+            if dsp is not None:
+                dsp.aec, dsp.ns = self.aec_on, self.ns_on   # read at the next 10 ms hop
+            self._pending_prefs[key] = on
+        elif key == "expressiveness":
+            self.shaper.gain = float(value) / 100.0
+            self._pending_prefs["expressiveness"] = int(value)
+        elif key == "background":
+            self.set_background(str(value))
+            self._pending_prefs["background"] = self.background
+        elif key == "eye_contact":
+            self.shaper.eye_contact = bool(value)
+            self.shaper.reset()
+            self._pending_prefs["eye_contact"] = bool(value)
+        elif key == "smooth":
+            self.smooth_mode = str(value)
+            self._pending_prefs["smooth"] = self.smooth_mode
+        elif key == "theme":
+            ui.apply_theme(str(value))
+            self._pending_prefs["theme"] = theme.NAME
+        elif key == "natural_motion":
+            self.set_natural_motion(bool(value), save=False)
+            self._pending_prefs["natural_motion"] = self.natural_motion
+        elif key == "netsim":
+            self.set_netsim(bool(value))
+        elif key == "idle_presence":
+            self.idle_presence = bool(value)
+            self._pending_prefs["idle_presence"] = self.idle_presence
+        elif key == "sounds":
+            self.sounds_on = bool(value)
+            self._pending_prefs["sounds"] = self.sounds_on
+
+    def open_settings(self, parent=None):
+        from .settings import SettingsDialog
+        self._pending_prefs = {}
+        dlg = SettingsDialog(self._settings_fields(), self._on_setting, level=self._mic_level.value,
+                             parent=parent)
+        dlg.exec()
+        if self._pending_prefs:
+            ui.save_prefs(**self._pending_prefs)
+            self._pending_prefs = {}
+
+    def set_theme(self, name: str, save: bool = True):
+        """Light or dark windows, switched at once (GUI thread)."""
+        ui.apply_theme(name)
+        if save:
+            ui.save_prefs(theme=theme.NAME)
+
+    # ── natural motion and the network simulator ────────────────────────────
+
+    def set_natural_motion(self, on: bool, save: bool = True):
+        """Every face (yours included) gets a displayed state that moves like
+        a real head (motion.NaturalMotion), or the received codes as they are."""
+        self.natural_motion = bool(on)
+        codecs = [r.codec for r in list(self.remotes.values())]
+        if self.self_codec is not None:
+            codecs.append(self.self_codec)
+        for codec in codecs:
+            codec.motion = NaturalMotion() if self.natural_motion else None
+        if save:
+            ui.save_prefs(natural_motion=self.natural_motion)
+        self._notices.put("Natural motion on: faces always move smoothly" if self.natural_motion
+                          else "Natural motion off: frames as they arrive")
+
+    def set_netsim(self, on: bool):
+        self.netsim_on = bool(on)
+        if not self.netsim_on:
+            for r in list(self.remotes.values()):
+                sim, r.netsim = r.netsim, None
+                held = sim.flush() if sim is not None else []
+                if held and self.loop is not None:
+                    self.loop.call_soon_threadsafe(self._deliver_motion, r.peer_id, held)
+        self._notices.put("Simulating a bad network: 20 % of motion lost, stalls of 0.3–0.6 s"
+                          if self.netsim_on else "Network simulation off")
+
+    def _deliver_motion(self, pid: str, messages: list):
+        """Event-loop thread: motion messages, as they reach the face."""
+        r = self.remotes.get(pid)
+        if r is None:
+            return
+        for data in messages:
+            if r.codec.on_message(data):            # a packet or a bundle
+                r.last_motion_at = time.perf_counter()
+                rec = self.recorder
+                if rec is not None:
+                    rec.motion(pid, data)
+
+    # ── recording ────────────────────────────────────────────────────────────
+
+    def start_recording(self, path: Optional[str] = None) -> bool:
+        """Records what crosses the wire (reference sets, motion, voices), not
+        pixels: ~0.4 MB a minute for two people. tools/replay_call.py renders
+        it as a video. Everyone in the call is told (the REC badge)."""
+        if self.recorder is not None:
+            return True
+        path = path or default_recording_path(self.args.room, folder=os.path.join(_ROOT, "outputs", "recordings"))
+        try:
+            rec = CallRecorder(path, room=self.args.room, me=self.args.name)
+        except Exception as exc:
+            log.warning("could not start recording: %s", exc)
+            self._notices.put(f"Couldn't start recording: {exc}")
+            return False
+        with self._ref_lock:
+            if self.reference_jpegs:
+                rec.reference(REC_SELF, list(self.reference_jpegs))
+        for pid, r in list(self.remotes.items()):
+            rec.participant(pid, r.name)
+            if r.ref_images:
+                rec.reference(pid, r.ref_images)
+        self.recorder = rec
+        if self.sender is not None:
+            self.sender.request_keyframe()
+        self.recording = True
+        self._send_state()
+        self._notices.put("Recording. Everyone in the call can see it")
+        print(f"  recording to {rec.path}")
+        return True
+
+    def stop_recording(self, quiet: bool = False) -> Optional[str]:
+        rec, self.recorder = self.recorder, None
+        if rec is None:
+            return None
+        self.recording = False
+        rec.close()
+        if not quiet:
+            self._send_state()
+        size = rec.bytes_written / 1e6
+        if rec.error:
+            msg = f"Recording stopped early: {rec.error}"
+        else:
+            msg = f"Recording saved ({rec.duration_s / 60:.1f} min, {size:.1f} MB)"
+        print(f"  {msg}: {rec.path}\n  replay: python tools/replay_call.py \"{rec.path}\"")
+        if not quiet:
+            self._notices.put(msg)
+        return rec.path
+
+    # ── chat and transcript ──────────────────────────────────────────────────
+
+    def send_chat(self, text: str):
+        """To everyone, peer to peer (ctrl channel); each side translates it
+        into the language it hears, through the relay."""
+        text = text.strip()[:2000]
+        if not text:
+            return
+        msg = {"type": "chat", "id": uuid.uuid4().hex[:10], "text": text, "lang": self.args.speaks,
+               "t": time.time()}
+        self._broadcast_ctrl(msg)
+        self.chat.append({"who": "", "name": self.args.name, "text": text, "translated": "",
+                          "lang": self.args.speaks, "t": msg["t"], "mine": True, "seq": next(self._seq)})
+        self._panel_version += 1
+
+    def _receive_chat(self, remote: RemoteState, msg: dict):
+        text = str(msg.get("text", "")).strip()[:2000]
+        if not text:
+            return
+        entry = {"who": remote.peer_id, "name": remote.name, "text": text, "translated": "",
+                 "lang": str(msg.get("lang") or ""), "t": time.time(), "mine": False, "seq": next(self._seq)}
+        self.chat.append(entry)
+        self._panel_version += 1
+        if self.panel != "chat":
+            self._chat_unread += 1
+            self._notices.put(f"{remote.name}: {text if len(text) <= 60 else text[:57] + '…'}")
+        self._chime("chat")
+        target = self.args.hear or self.args.speaks
+        if self.relay is not None and entry["lang"] and target and entry["lang"] != target:
+            def done(texts, e=entry):
+                if texts and texts[0] and texts[0] != e["text"]:
+                    e["translated"] = texts[0]
+                    self._panel_version += 1
+            self.relay.request_translation([text], entry["lang"], target, done)
+
+    def _chat_lines(self) -> tuple:
+        out = []
+        for e in self.chat:
+            shown = e["translated"] or e["text"]
+            orig = f"{lang_name(e['lang'])}: {e['text']}" if e["translated"] else ""
+            out.append(cv.ChatLine(e["name"], shown, orig, time.strftime("%H:%M", time.localtime(e["t"])),
+                                   e["mine"], "chat"))
+        return tuple(out)
+
+    def _transcript_entries(self) -> list:
+        """(t, name, text, kind, mine) for the speech and the chat, in order."""
+        rows = [(t, name, text, "speech", False, seq) for t, name, text, seq in self.transcript.values()]
+        rows += [(e["t"], e["name"], e["translated"] or e["text"], "chat", e["mine"], e["seq"])
+                 for e in self.chat]
+        return [r[:5] for r in sorted(rows, key=lambda r: (r[0], r[5]))]
+
+    def _transcript_lines(self) -> tuple:
+        return tuple(cv.ChatLine(name, text, "", time.strftime("%H:%M:%S", time.localtime(t)), mine, kind)
+                     for t, name, text, kind, mine in self._transcript_entries())
+
+    def transcript_markdown(self) -> str:
+        rows = self._transcript_entries()
+        people = sorted({self.args.name} | {r.name for r in self.remotes.values()}
+                        | {name for _, name, _, _, _ in rows})
+        start = rows[0][0] if rows else time.time()
+        lines = [f"# SemFace call: room '{self.args.room}'", "",
+                 f"{time.strftime('%d %b %Y, %H:%M', time.localtime(start))} · {', '.join(people)}", ""]
+        if self.args.hear:
+            lines += [f"Speech as heard in {lang_name(self.args.hear)} (live translation).", ""]
+        for t, name, text, kind, mine in rows:
+            who = f"{name} (you)" if mine else name
+            lines.append(f"- **{time.strftime('%H:%M:%S', time.localtime(t))} {who}**"
+                         f"{' (chat)' if kind == 'chat' else ''}: {text}")
+        return "\n".join(lines) + "\n"
+
+    def export_transcript(self, path: str) -> bool:
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(self.transcript_markdown())
+            return True
+        except OSError as exc:
+            log.warning("could not save the transcript: %s", exc)
+            return False
+
+    def set_panel(self, panel: str):
+        self.panel = panel if panel in ("", "chat", "transcript") else ""
+        if self.panel == "chat":
+            self._chat_unread = 0
+
+    def _state_msg(self) -> dict:
+        return {"type": "state", "muted": self.mic_muted, "cam_off": self.cam_paused,
+                "hand": self.hand_raised, "recording": self.recording, "bg": self.background}
+
+    def set_background(self, name: str):
+        """Your studio background: only its name is sent; everyone (your own
+        preview too) draws your face over it."""
+        if name not in backgrounds.BACKGROUNDS:
+            return
+        self.background = name
+        self._send_state()
+        if self.self_codec is not None:
+            codec = self.self_codec
+            threading.Thread(target=codec.set_background, args=(backgrounds.make(name),), daemon=True).start()
+        self._notices.put(f"Background: {backgrounds.label(name)}")
+
+    def _broadcast_ctrl(self, msg: dict):
+        if self.loop is None:
+            return
+        for peer in list(self.peers.values()):
+            self.loop.call_soon_threadsafe(_swallow, peer.send_ctrl, msg)
+
+    def _send_state(self):
+        self._broadcast_ctrl(self._state_msg())
+
+    def set_mic_muted(self, muted: bool):
+        if self.relay is None:
+            self._notices.put("Audio is off in this call")
+            return
+        self.mic_muted = bool(muted)
+        self._send_state()
+        self._notices.put("Microphone off" if self.mic_muted else "Microphone on")
+
+    def set_cam_paused(self, paused: bool):
+        """Camera off: nothing is tracked or sent, and a real webcam is released
+        (its light goes off). Peers see your avatar idling instead."""
+        if self.source is None:
+            return
+        paused = bool(paused)
+        if paused == self.cam_paused:
+            return
+        self.cam_paused = paused
+        self._send_state()
+        if paused:
+            self._notices.put("Camera off")
+            if isinstance(self.source, CameraReader):
+                with self._source_lock:
+                    old, self.source = self.source, None
+                old.close()
+            return
+        self._notices.put("Camera on")
+        if self.source is None:
+            def reopen():
+                try:
+                    src = CameraReader(self.args.camera, self.args.width, self.args.height,
+                                       fps=self.args.camera_fps, backend=self.args.camera_backend)
+                except Exception as exc:
+                    self._notices.put(f"Couldn't reopen the camera: {exc}")
+                    self.cam_paused = True
+                    self._send_state()
+                    return
+                with self._source_lock:
+                    self.source = src
+                if self.sender is not None:
+                    self.sender.request_keyframe()
+            threading.Thread(target=reopen, daemon=True).start()
+        elif self.sender is not None:
+            self.sender.request_keyframe()
+
+    def toggle_hand(self):
+        self.hand_raised = not self.hand_raised
+        self._send_state()
+        self._notices.put("Hand raised" if self.hand_raised else "Hand lowered")
+
+    def send_reaction(self, emoji: str):
+        if emoji not in REACTION_SET:
+            return
+        self._my_reactions.append((emoji, time.monotonic()))
+        self._broadcast_ctrl({"type": "react", "emoji": emoji})
+
+    def set_self_view(self, view: str):
+        """Your tile: "camera" (no self render, saves GPU) or "avatar" (your face
+        drawn exactly as the others see it, with your camera small in a corner)."""
+        if view not in ("camera", "avatar") or self.source is None:
+            return
+        self.self_view = view
+        self.set_self_preview(view == "avatar")
+
+    def _chime(self, kind: str, force: bool = False):
+        """A short UI sound through the call's speaker (none without audio)."""
+        if self.speaker is None or not (self.sounds_on or force):
+            return
+        notes = {"join": (660, 880), "leave": (880, 587), "hand": (988,),
+                 "test": (523, 659, 784, 1047), "chat": (1175,)}.get(kind)
+        if not notes:
+            return
+        sr, dur = SAMPLE_RATE, 0.11
+        t = np.arange(int(sr * dur)) / sr
+        env = np.minimum(1.0, t / 0.01) * np.exp(-t / 0.05)
+        tone = np.concatenate([0.18 * env * np.sin(2 * np.pi * f * t) for f in notes]).astype(np.float32)
+        try:
+            self.speaker.push("__ui__", tone)
+        except Exception as exc:
+            log.debug("chime failed: %s", exc)
+
     # ── UI (main thread) ─────────────────────────────────────────────────────
 
-    def header_text(self) -> str:
-        """The HUD line: what we send per stream, our packets' header included."""
-        tx_v, tx_a = self._tx_video.kbps(), self._tx_audio.kbps()
-        ref_kbps = ui.h264_reference_kbps(self.args.width, self.args.height, self.args.fps)
-        motion = "motion off"
+    def _badge(self) -> tuple[str, str]:
+        """The header chip: our motion bitrate against a video call's."""
+        if self.sender is None or self.cam_paused:
+            return "", ""
+        kbps = self._tx_msgs.kbps()
+        if kbps <= 0:
+            return "", ""
+        times = HD_VIDEO_KBPS / kbps
+        return (f"Face {kbps:.2f} kbps · {times:,.0f}× less than HD video",
+                f"Your face is sent as {self._tx_video.pps():.0f} expression codes a second, "
+                f"{kbps:.2f} kbps. A 720p video call needs about {HD_VIDEO_KBPS / 1000:.1f} Mbps "
+                "(Zoom's published figure).")
+
+    def _sample_history(self):
+        """Once a second: the numbers the stats panel plots."""
+        now = time.monotonic()
+        if now - self._history_t < 1.0:
+            return
+        self._history_t = now
+
+        def put(key, value):
+            self._history.setdefault(key, deque(maxlen=HISTORY_LEN)).append(value)
+        put("tx_kbps", self._tx_msgs.kbps() if self.sender is not None else None)
+        put("track_ms", self._track_ms if self.sender is not None else None)
+        for r in list(self.remotes.values()):
+            put(f"{r.peer_id}:fps", r.renders.pps())
+            put(f"{r.peer_id}:lat", r.latency_median())
+        live = {f"{pid}:{k}" for pid in self.remotes for k in ("fps", "lat")} | {"tx_kbps", "track_ms"}
+        for key in [k for k in self._history if k not in live]:
+            del self._history[key]
+
+    def _stats_sections(self) -> list:
+        hist = self._history
+        sections = []
         if self.sender is not None:
-            # Payload (what a codec bitrate counts), then the same messages with
-            # their SCTP/DTLS/UDP/IP headers (semface/code/bundle.py).
             msgs, size = self._tx_msgs.pps(), self._tx_msgs.mean_bytes()
             wire = msgs * datachannel_wire_bytes(int(size)) * 8 / 1000 if msgs else 0.0
-            motion = (f"motion {self._tx_msgs.kbps():.2f} kbps ({self._tx_video.pps():.0f} codes/s "
-                      f"in {msgs:.0f} msg/s of {size:.0f} B; packets {tx_v:.1f} kbps), "
-                      f"~{wire:.0f} kbps on the wire")
-        audio = f"audio {tx_a:.1f} kbps" if self.relay is not None else "audio off"
-        return (f"TX per stream: {motion} + {audio}    renderer {self.args.renderer}    "
-                f"(H.264 at {self.args.width}x{self.args.height} would need ~{ref_kbps:.0f} kbps)")
+            lines = (f"{self._tx_video.pps():.0f} codes/s in {msgs:.0f} messages/s of {size:.0f} B",
+                     f"motion {self._tx_msgs.kbps():.2f} kbps payload, ~{wire:.0f} kbps on the wire",
+                     (f"audio {self._tx_audio.kbps():.1f} kbps" + self._dsp_text())
+                     if self.relay is not None else "audio off",
+                     f"renderer {self.args.renderer}"
+                     + (f", self view {self._self_renders.pps():.0f} fps {self._self_render_ms:.0f} ms"
+                        if self.self_preview else ""))
+            sections.append(cv.StatsSection(
+                "You (sending)", lines,
+                (cv.Series("motion", tuple(hist.get("tx_kbps", ())), "kbps", ui.GREEN),
+                 cv.Series("tracking", tuple(hist.get("track_ms", ())), "ms", ui.AMBER))))
+        for r in list(self.remotes.values()):
+            peer = self.peers.get(r.peer_id)
+            if peer is None:
+                continue
+            v_kbps, a_kbps = peer.stats_rx.kbps()
+            codec = r.codec
+            lat = r.latency_median()
+            have_sync = r.av_sync.playhead_t_ms() is not None
+            lines = (f"motion {v_kbps:.2f} kbps, audio {a_kbps:.1f} kbps"
+                     + (" · via relay" if getattr(peer, "relayed", False) else " · direct"),
+                     f"render {r.render_ms:.0f} ms, latency {f'{lat:.0f} ms' if lat is not None else 'n/a'}",
+                     f"lost {codec.lost}, skipped {codec.dropped}, A/V drift "
+                     + (f"{r.sync_drift_ms:+.0f} ms" if have_sync else "n/a")
+                     + (f", mouth from audio {codec.mouth_weight * 100:.0f}%" if codec.mouth_weight > 0 else ""))
+            if codec.motion is not None:
+                lines += (codec.motion.stats_text(),)
+            if r.netsim is not None:
+                lines += (f"simulated bad network: {r.netsim.dropped} messages dropped, "
+                          f"{r.netsim.stalls} stalls",)
+            sections.append(cv.StatsSection(
+                r.name, lines,
+                (cv.Series("frames", tuple(hist.get(f"{r.peer_id}:fps", ())), "fps", ui.ACCENT),
+                 cv.Series("latency", tuple(hist.get(f"{r.peer_id}:lat", ())), "ms", ui.AMBER))))
+        return sections
+
+    def _dsp_text(self) -> str:
+        dsp = self.dsp
+        if dsp is None:
+            return ""
+        if not dsp.aec:
+            return ", echo cancel off" + (", denoise on" if dsp.ns else "")
+        delay = dsp.delay_ms
+        echo = (f", echo cut {dsp.erle_db:.0f} dB (delay {delay:.0f} ms)" if delay is not None
+                else ", echo cancel waiting for speech")
+        return echo + (", denoise on" if dsp.ns else "")
+
+    def _update_speaker(self) -> Optional[str]:
+        """The peer in the spotlight: the loudest talker, held for a moment so
+        the layout does not flicker between two people."""
+        now = time.monotonic()
+        levels = {pid: r.speaking() for pid, r in self.remotes.items()}
+        best = max(levels, key=levels.get, default=None)
+        cur = self._speaker if self._speaker in levels else None
+        if best is not None and levels[best] > 0.25 and best != cur:
+            if cur is None or now - self._speaker_since > SPEAKER_HOLD_S:
+                self._speaker, self._speaker_since = best, now
+        elif cur is None and levels:
+            self._speaker = next(iter(levels))
+        return self._speaker
 
     def ui_loop(self):
         """Run the call window on the main thread until the user leaves."""
-        win: Optional[ui.CallWindow] = None
+        win: Optional[cv.CallWindow] = None
 
-        def refresh() -> Optional[ui.CallState]:
+        def refresh() -> Optional[cv.CallState]:
             if not self.running:
                 win.close()
                 return None
-            tiles = [self._self_tile()] + [self._remote_tile(r)
-                                           for r in list(self.remotes.values())]
+            self._sample_history()
+            tiles = [self._self_tile()] + [self._remote_tile(r) for r in list(self.remotes.values())]
             while not self._notices.empty():
                 win.toast(self._notices.get_nowait())
-            return ui.CallState(tiles, self.header_text(), self._controls())
+            badge, tip = self._badge() if self.joined else ("", "")
+            if self.joined and self._joined_at is not None:
+                secs = int(time.monotonic() - self._joined_at)
+                timer = (f"{secs // 3600}:{secs // 60 % 60:02d}:{secs % 60:02d}" if secs >= 3600
+                         else f"{secs // 60:02d}:{secs % 60:02d}")
+            else:
+                timer = ""
+            return cv.CallState(
+                tiles=tiles, controls=self._controls(), timer=timer,
+                green_room=not self.joined, waiting="" if self.joined else self._waiting_text(),
+                panel=self.panel, panel_version=self._panel_version,
+                chat=self._chat_lines() if self.panel == "chat" else (),
+                transcript=self._transcript_lines() if self.panel == "transcript" else (),
+                recording=self.recording or any(r.recording for r in self.remotes.values()),
+                badge=badge, badge_tip=tip,
+                stats=self._stats_sections() if self.show_stats else [],
+                show_stats=self.show_stats, layout=self.layout,
+                pinned=self.pinned if self.pinned in self.remotes else None,
+                speaker=self._update_speaker())
 
         def on_action(action: str):
             if action == "leave":
                 self.running = False
                 win.close()
-            elif action == "recalibrate":
-                if self.sender is not None:
-                    self.sender.request_keyframe()
-                win.toast("Sending a keyframe")
-            elif action == "change_reference":
-                start = os.path.dirname(os.path.abspath(self.args.reference[0])) \
-                    if self.args.reference else os.getcwd()
-                paths = win.choose_images(start)
-                if paths and self.running:
-                    self.change_reference(paths[:P.MAX_REFERENCE_FRAMES])
-            elif action == "preview":
-                self.set_self_preview(not self.self_preview)
+            elif action == "join":
+                self.join()
+                win.toast(f"Joining '{self.args.room}'…")
+            elif action == "settings":
+                self.open_settings(win)
+            elif action == "natural":
+                self.set_natural_motion(not self.natural_motion)
+            elif action == "theme":
+                self.set_theme("light" if theme.is_dark() else "dark")
+            elif action == "record":
+                if self.recorder is None:
+                    self.start_recording()
+                else:
+                    self.stop_recording()
+            elif action.startswith("chat:"):
+                self.send_chat(action[5:])
+            elif action == "panel:toggle-chat":
+                self.set_panel("" if self.panel == "chat" else "chat")
+            elif action.startswith("panel:"):
+                self.set_panel(action.split(":", 1)[1])
+            elif action == "transcript:export":
+                default = os.path.join(os.path.expanduser("~"), "Documents",
+                                       f"semface_{self.args.room}_{time.strftime('%Y%m%d_%H%M')}.md")
+                path = win.ask_save_path("Save the transcript", default)
+                if path:
+                    win.toast(f"Saved {os.path.basename(path)}" if self.export_transcript(path)
+                              else "Couldn't save the transcript")
+            elif action == "mic":
+                self.set_mic_muted(not self.mic_muted)
+            elif action == "camera":
+                self.set_cam_paused(not self.cam_paused)
             elif action == "selfview":
-                self.self_view = "camera" if self.self_view == "avatar" else "avatar"
-                win.toast("Showing your camera" if self.self_view == "camera"
-                          else "Showing your generated avatar")
+                self.set_self_view("camera" if self.self_view == "avatar" else "avatar")
+            elif action.startswith("selfview:"):
+                self.set_self_view(action.split(":", 1)[1])
+            elif action == "avatar":
+                self._choose_avatar(win)
+            elif action.startswith("react:"):
+                self.send_reaction(action.split(":", 1)[1])
+            elif action == "hand":
+                self.toggle_hand()
+            elif action == "captions":
+                self.captions_on = not self.captions_on
+                win.toast("Captions on" if self.captions_on else "Captions off")
+            elif action.startswith("layout:"):
+                mode = action.split(":", 1)[1]
+                if mode == "next":
+                    mode = cv.LAYOUTS[(cv.LAYOUTS.index(self.layout) + 1) % len(cv.LAYOUTS)]
+                if mode in cv.LAYOUTS:
+                    self.layout = mode
+                    ui.save_prefs(layout=mode)
+                    win.toast(f"{cv.LAYOUT_NAMES[mode]} layout")
+            elif action.startswith("pin:"):
+                key = action.split(":", 1)[1]
+                self.pinned = None if self.pinned == key else key
+                if self.pinned and self.layout == "grid":
+                    self.layout = "spotlight"
+                r = self.remotes.get(key)
+                win.toast(f"Pinned {r.name}" if self.pinned and r else "Unpinned")
+            elif action == "stats":
+                self.show_stats = not self.show_stats
+            elif action == "neutral":
+                self.reset_neutral()
             elif action == "snapshot":
                 os.makedirs("outputs", exist_ok=True)
                 path = os.path.join("outputs", f"conference_{int(time.time())}.png")
@@ -949,31 +2031,105 @@ class ConferenceApp:
                 else:
                     win.toast("Could not save the snapshot")
 
-        win = ui.CallWindow(WINDOW_TITLE, self.args.room, self.args.tile, refresh, on_action)
-        win.toast(f"Joined '{self.args.room}'", 3.0)
+        invite = (f"Join my SemFace call: room '{self.args.room}' "
+                  f"(signaling {self.args.signaling})")
+        win = cv.CallWindow(WINDOW_TITLE, self.args.room, self.args.tile, refresh, on_action,
+                            invite=invite)
+        if self.joined:
+            win.toast(f"Joined '{self.args.room}'", 3.0)
         ui.exec_window(win)
 
-    def _controls(self) -> list:
-        controls = []
-        if self.source is not None:
-            on = self.self_preview
-            label = "Preparing…" if self._self_building else f"Self preview: {'on' if on else 'off'}"
-            controls.append(ui.Control("P", label, "preview", "toggle_on" if on else "default"))
-            if on:
-                controls.append(ui.SELF_VIEW_CONTROL)
-        controls.append(ui.Control(
-            "I", "Changing reference…" if self._ref_changing else "Change reference",
-            "change_reference"))
-        return controls + ui.CALL_CONTROLS
+    def _choose_avatar(self, win):
+        """A: the avatar gallery (your personal avatars, the kit's faces,
+        examples, or image files), then switch to the choice mid-call."""
+        from .avatars import AvatarDialog, find_avatars
+        current = getattr(self.args, "avatar", None) or ""
+        dlg = AvatarDialog(find_avatars(_ROOT), EXAMPLES_DIR, current=current, parent=win)
+        choice = dlg.choose()
+        if choice is None or not self.running:
+            return
+        if choice.kind == "create":
+            from .wizard import AvatarWizard
+            made = AvatarWizard(win, camera=-1 if self.args.video else self.args.camera,
+                                name=self.args.name, in_call=self.joined).run()
+            if made and self.running:
+                self.change_avatar(*made)
+            return
+        if choice.tracked:
+            self.change_avatar(choice.tracked, choice.refiner)
+        elif choice.images:
+            self.change_reference(choice.images[:P.MAX_REFERENCE_FRAMES - 1])
 
-    def _self_tile(self) -> ui.Tile:
+    def _controls(self) -> list:
+        C = cv.Control
+        controls = []
+        if self.relay is not None:
+            controls.append(C("M", "Unmute" if self.mic_muted else "Mute", "mic",
+                              "mic_off" if self.mic_muted else "mic", "off" if self.mic_muted else "default"))
+        if self.sender is not None and (self.source is not None or self.cam_paused):
+            controls.append(C("C", "Start camera" if self.cam_paused else "Stop camera", "camera",
+                              "video_off" if self.cam_paused else "video",
+                              "off" if self.cam_paused else "default"))
+            busy = self._self_building
+            controls.append(C("V", "Preparing your avatar…" if busy else
+                              f"Your tile shows: {'avatar' if self.self_view == 'avatar' else 'camera'}",
+                              "selfview", "selfview", "on" if self.self_view == "avatar" else "default"))
+        controls.append(C("A", "Changing avatar…" if self._ref_changing else "Change avatar",
+                          "avatar", "avatar", group=1))
+        if not self.joined:
+            # the green room: get ready, then join
+            controls.append(C("P", "Settings", "settings", "gear", group=1))
+            controls.append(C("J", "Join now", "join", "video", "primary", group=2))
+            controls.append(C("Q", "Leave", "leave", "leave", "danger", group=2))
+            return controls
+        controls.append(C("E", "Reactions", "react:menu", "smile", group=1,
+                          menu=tuple(C(str(i + 1), name, f"react:{e}", text=e)
+                                     for i, (e, name) in enumerate(REACTIONS))))
+        controls.append(C("H", "Lower hand" if self.hand_raised else "Raise hand", "hand", "hand",
+                          "on" if self.hand_raised else "default", group=1))
+        if self.relay is not None:
+            controls.append(C("K", "Hide captions" if self.captions_on else "Show captions", "captions",
+                              "captions", "on" if self.captions_on else "default", group=1))
+        unread = self._chat_unread
+        controls.append(C("T", "Hide chat" if self.panel == "chat" else "Chat", "panel:toggle-chat", "chat",
+                          "on" if self.panel == "chat" else "default", group=1,
+                          badge=(str(unread) if unread < 10 else "9+") if unread else ""))
+        controls.append(C("G", f"Natural motion: {'on' if self.natural_motion else 'off'}", "natural", "motion",
+                          "on" if self.natural_motion else "default", group=2))
+        controls.append(C("L", f"Layout: {cv.LAYOUT_NAMES[self.layout]}", "layout:next",
+                          "spotlight" if self.layout != "grid" else "layout", group=2,
+                          menu=tuple(C("", cv.LAYOUT_NAMES[m], f"layout:{m}", "layout" if m == "grid"
+                                       else "spotlight", "on" if m == self.layout else "default")
+                                     for m in cv.LAYOUTS)))
+        more = [C("D", "Hide statistics" if self.show_stats else "Show statistics", "stats", "stats",
+                  "on" if self.show_stats else "default"),
+                C("Y", "Hide transcript" if self.panel == "transcript" else "Transcript",
+                  "panel:" if self.panel == "transcript" else "panel:transcript", "captions",
+                  "on" if self.panel == "transcript" else "default"),
+                C("R", "Stop recording" if self.recorder is not None else "Record the call", "record", "record",
+                  "danger" if self.recorder is not None else "default"),
+                C("F", "Full screen", "fullscreen", "fullscreen"),
+                C("S", "Snapshot", "snapshot", "camera"),
+                C("B", "Light mode" if theme.is_dark() else "Dark mode", "theme", "sun" if theme.is_dark() else "moon")]
+        if self.sender is not None and self.source is not None:
+            more.append(C("N", "Reset neutral face", "neutral", "neutral"))
+        controls.append(C("P", "Settings", "settings", "gear", group=2))
+        controls.append(C("", "More", "more:menu", "more", group=2, menu=tuple(more)))
+        controls.append(C("Q", "Leave call", "leave", "leave", "danger", group=3))
+        return controls
+
+    def _self_tile(self) -> cv.Tile:
         slot = self.self_slot.peek()
         status, camera = slot if slot else ("waiting", None)
         codec = self.self_codec if self.self_preview else None
         generated = None
         if codec is not None:
             # With no face to drive it, the avatar goes back to the reference frame.
-            generated = codec.reference_bgr if status == "noface" else codec.last_frame_bgr
+            generated = codec.reference_bgr if status in ("noface", "paused") else codec.last_frame_bgr
+            if status == "paused" and self._self_idle is not None and codec.last_frame_bgr is not None:
+                generated = codec.last_frame_bgr
+            if codec.motion is not None and codec.motion.has_state and codec.last_frame_bgr is not None:
+                generated = codec.last_frame_bgr        # natural motion: held, alive, never a cut
 
         if self.sender is not None:
             cam_fps = getattr(self.source, "delivered_fps", None)
@@ -988,43 +2144,47 @@ class ConferenceApp:
             subtitle = "no camera: listen-only"
             camera = np.ascontiguousarray(self.reference_rgb[0][..., ::-1])
 
-        if self.self_view == "avatar" and generated is not None:
-            image, inset = generated, camera
-            badge, inset_label = "Generated · what others see", "camera"
+        reference = np.ascontiguousarray(self.reference_rgb[0][..., ::-1])
+        if status == "paused":
+            image, inset, badge = generated if generated is not None else reference, None, ""
+        elif self.self_view == "avatar" and generated is not None:
+            image, inset, badge = generated, camera, ""
         else:
-            image, inset = camera, generated
-            badge = "Camera" if codec is not None else "Camera · self preview off"
-            if self.sender is None:
-                badge = "Reference · no camera"
-            inset_label = "generated"
+            image, inset, badge = camera, None, ""
         if image is None:
             image, inset = inset, None
         badge_color = ui.ACCENT
         if status == "noface":
             badge, badge_color = "No face detected", ui.RED
+        message, big = self._neutral_overlay()
+        speaking = 0.0 if self.mic_muted else (self._my_voice.value() if self.relay is not None
+                                               else self._my_mouth.value())
+        return cv.Tile(
+            title=f"{self.args.name} (you)", image=image, subtitle=subtitle,
+            status="camera off" if status == "paused" else "starting camera…",
+            accent=ui.GREEN if status in ("ok", "paused") or self.sender is None else ui.RED,
+            inset=inset, inset_label="", badge=badge if image is not None else "",
+            badge_color=badge_color, key="", is_self=True, muted=self.mic_muted or self.relay is None,
+            cam_off=self.cam_paused, hand=self.hand_raised, recording=self.recording,
+            speaking=speaking, reactions=tuple(self._my_reactions), overlay=message, overlay_big=big,
+            view=(self.self_view if self.source is not None or self.cam_paused else ""))
 
-        return ui.Tile(
-            title=f"{self.args.name} (you)",
-            image=image,
-            subtitle=subtitle,
-            status="starting camera…",
-            accent=ui.GREEN if status == "ok" or self.sender is None else ui.RED,
-            inset=inset,
-            inset_label=inset_label,
-            badge=badge if image is not None else "",
-            badge_color=badge_color,
-        )
-
-    def _remote_tile(self, remote: RemoteState) -> ui.Tile:
+    def _remote_tile(self, remote: RemoteState) -> cv.Tile:
         peer = self.peers.get(remote.peer_id)
         codec = remote.codec
         image = codec.last_frame_bgr if codec.ready else None
         stalled = (codec.ready and remote.last_motion_at > 0
                    and time.perf_counter() - remote.last_motion_at > NO_MOTION_TIMEOUT_S)
         idle = codec.ready and (stalled or codec.face_lost or image is None)
-        if idle:
+        natural = codec.motion is not None and codec.motion.has_state and codec.last_frame_bgr is not None
+        if natural:
+            image, idle = codec.last_frame_bgr, False    # natural motion: held, alive, never a cut
+        elif remote.cam_off and remote.idle is not None and codec.last_frame_bgr is not None:
+            image, idle = codec.last_frame_bgr, False    # camera-off presence
+        elif idle:
             image = codec.reference_bgr
 
+        signal = -1
         if peer is not None:
             v_kbps, a_kbps = peer.stats_rx.kbps()
             have_sync = remote.av_sync.playhead_t_ms() is not None
@@ -1040,34 +2200,49 @@ class ConferenceApp:
                              f"({remote.mouth_rx.kbps():.1f} kbps)")
             if remote.voice_translated:
                 subtitle += f"   → {self.args.hear}"
+            if codec.ready:
+                total = codec.received + codec.lost
+                moving = not (remote.cam_off or stalled or codec.face_lost)
+                signal = cv.signal_bars(codec.lost / total if total > 50 else None, latency,
+                                        remote.renders.pps() if moving else None,
+                                        expected_fps=min(25.0, self.args.fps),
+                                        connected=remote.status not in ("failed", "closed", "disconnected"))
         else:
             subtitle = ""
         if (remote.voice_translated and self.speaker is not None
                 and self.speaker.backlog_ms(remote.peer_id) > 0):
             remote.captions.keep_alive()
         badge = ""
-        if idle:
+        if idle and not remote.cam_off:
             badge = "No face · reference frame" if codec.face_lost else "Reference frame"
-        return ui.Tile(title=remote.name, image=image, subtitle=subtitle,
+        now = time.monotonic()
+        return cv.Tile(title=remote.name, image=image, subtitle=subtitle,
                        badge=badge, badge_color=ui.RED,
-                       caption=remote.captions.text(),
+                       caption=remote.captions.text() if self.captions_on else "",
                        status=remote.status or "waiting…",
-                       accent=ui.GREEN if codec.ready else ui.AMBER)
+                       accent=ui.GREEN if codec.ready else ui.AMBER,
+                       key=remote.peer_id, muted=remote.muted, cam_off=remote.cam_off,
+                       hand=remote.hand, recording=remote.recording, speaking=remote.speaking(),
+                       signal=signal,
+                       reactions=tuple((e, t) for e, t in remote.reactions if now - t < cv.REACTION_S))
 
     # ── run ──────────────────────────────────────────────────────────────────
 
     def run(self, foreground: Optional[Callable[[], None]] = None):
         """Join the call and block until it ends. `foreground` runs on the main
         thread instead of the call window (headless.py passes its own)."""
-        thread = threading.Thread(
-            target=lambda: asyncio.run(self._async_main()), daemon=True)
-        thread.start()
+        if foreground is not None or not getattr(self.args, "green_room", True):
+            self.join()
+        else:
+            threading.Thread(target=self._watch_room, daemon=True).start()
         self.start_workers()
         try:
             (foreground or self.ui_loop)()
         finally:
             self.running = False
-            thread.join(timeout=5.0)
+            self.stop_recording(quiet=True)
+            if self._net_thread is not None:
+                self._net_thread.join(timeout=5.0)
             if self.source is not None:
                 self.source.close()
             if self.mic is not None:
@@ -1145,8 +2320,21 @@ def parse_args(argv=None):
     p.add_argument("--room", "-r", default=None, help="Room to join (default: demo)")
     p.add_argument("--signaling", default=None,
                    help=f"Signaling websocket URL (default: {DEFAULT_SIGNALING})")
+    p.add_argument("--green-room", action=argparse.BooleanOptionalAction, default=True,
+                   help="Open the call window before joining (your face, devices, who is in the "
+                        "room) and join with 'Join now' (on by default; --no-green-room joins at once)")
     p.add_argument("--lobby", action="store_true",
                    help="Always show the lobby, even when --reference is given")
+    p.add_argument("--theme", choices=tuple(theme.NAMES), default=None,
+                   help="Light or dark windows (default: the saved setting, else light)")
+    p.add_argument("--natural-motion", action=argparse.BooleanOptionalAction, default=None,
+                   help="Faces always move like real heads: gaps, lag and lost faces are bridged "
+                        "smoothly, ~30 ms later (default: the saved setting, else on)")
+    p.add_argument("--netsim", action="store_true",
+                   help="Demo: make the incoming motion look like a bad network (drops, stalls, bursts)")
+    p.add_argument("--record", nargs="?", const="auto", default=None, metavar="FILE",
+                   help="Record the call from the moment you join (everyone is told). Without FILE: "
+                        "outputs/recordings/<room>_<time>.semrec. Replay: tools/replay_call.py")
     p.add_argument("--stun", nargs="*", default=[DEFAULT_STUN],
                    help="STUN URLs (pass with no values to disable)")
     p.add_argument("--turn", nargs="*", default=[],
@@ -1233,6 +2421,10 @@ def parse_args(argv=None):
 
     g = p.add_argument_group("audio (Opus through the relay server)")
     g.add_argument("--no-audio", action="store_true")
+    g.add_argument("--aec", action=argparse.BooleanOptionalAction, default=None,
+                   help="Echo cancellation on the mic (default: the saved setting, else on)")
+    g.add_argument("--noise-suppression", action=argparse.BooleanOptionalAction, default=None,
+                   help="Noise suppression on the mic (default: the saved setting, else on)")
     g.add_argument("--relay", "--translate-server", default=None, metavar="URL",
                    help="Relay server's conference endpoint; all voice goes through it, "
                         "translated or passed on untouched. For the GPU server, open an "
@@ -1313,9 +2505,15 @@ def main(argv=None):
         from .headless import run_headless
         return run_headless(args)
     ui.ensure_app()
+    if args.theme:
+        ui.apply_theme(args.theme)
     if args.lobby or not have_reference:
+        from .avatars import avatar_label, find_avatars
         prefs = ui.load_prefs()
+        last_avatar = args.avatar or prefs.get("avatar") or ""
         result = ui.run_lobby(
+            avatars=find_avatars(_ROOT),
+            avatar=last_avatar if last_avatar and os.path.isfile(last_avatar) else "",
             name=args.name or prefs.get("name") or _default_name(),
             room=args.room or "",
             references=args.reference or prefs.get("references"),
@@ -1338,12 +2536,19 @@ def main(argv=None):
         args.preview_self = result.preview_self
         args.relay = result.translate_server
         args.speaks, args.hear = result.speaks, result.hear
-        ui.save_prefs(name=result.name, references=result.references,
+        if result.avatar:
+            args.avatar, args.my_refiner = result.avatar, result.refiner or None
+        else:
+            # The refiner of a personal avatar fits that face only: drop it with it.
+            args.avatar, args.my_refiner = None, (None if args.avatar else args.my_refiner)
+        prefs_refs = result.references or prefs.get("references") or []
+        ui.save_prefs(name=result.name, references=prefs_refs,
                       signaling=result.signaling, room=result.room,
                       preview_self=result.preview_self, relay=result.translate_server,
-                      speaks=result.speaks, hear=result.hear)
-        print(f"{'Creating' if result.created else 'Joining'} room '{args.room}' "
-              f"as {args.name} with {len(args.reference)} reference frames")
+                      speaks=result.speaks, hear=result.hear, avatar=result.avatar)
+        what = (f"avatar '{avatar_label(result.avatar)}'" if result.avatar
+                else f"{len(args.reference)} reference frames")
+        print(f"{'Creating' if result.created else 'Joining'} room '{args.room}' as {args.name} with {what}")
 
     error = complete_args(args)
     if error:

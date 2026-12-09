@@ -66,6 +66,11 @@ class StubRenderer:
         }
         return self._draw(avatar, info)
 
+    def set_background(self, avatar: Avatar, rgb) -> None:
+        """Fill what the moved reference leaves uncovered with `rgb` (or grey)."""
+        avatar.state["background"] = (None if rgb is None else
+                                      resize_rgb(center_square(as_rgb_uint8(rgb)), avatar.size))
+
     # ── FLAME path (same signature as the model adapters) ────────────────────
 
     def render_flame(self, avatar: Avatar, flame_params: Mapping[str, Any]) -> np.ndarray:
@@ -110,7 +115,8 @@ class StubRenderer:
         src_y = (-sn * xx + c * yy + s / 2).astype(np.int32)
         inside = (src_x >= 0) & (src_x < s) & (src_y >= 0) & (src_y < s)
         out = avatar.reference[np.clip(src_y, 0, s - 1), np.clip(src_x, 0, s - 1)]
-        out[~inside] = _BG
+        bg = avatar.state.get("background")
+        out[~inside] = _BG if bg is None else bg[~inside]
         return out
 
     def _cartoon(self, img: np.ndarray, info: dict[str, Any]) -> None:

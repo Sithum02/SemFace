@@ -282,7 +282,53 @@ class GAGAvatarRenderer:
     def render_flame_tensor(self, avatar: Avatar, flame_params: Mapping[str, Any]):
         """-> float tensor 3x512x512 in 0..1 on the GPU (no host copy)."""
         raw = self.render_features(avatar, flame_params)
-        return self.refine(raw, avatar.state.get("student")).float().clamp(0, 1)[0]
+        img = self.refine(raw, avatar.state.get("student")).float().clamp(0, 1)[0]
+        bg = avatar.state.get("background")
+        return img if bg is None else self._composite(avatar, img, bg)
+
+    # ── backgrounds ──────────────────────────────────────────────────────────
+
+    def set_background(self, avatar: Avatar, rgb: Optional[np.ndarray]) -> None:
+        """Draw this avatar over `rgb` (HxWx3 uint8, any size; centre-cropped)
+        instead of black, or on black again with None."""
+        if rgb is None:
+            avatar.state.pop("background", None)
+            return
+        self.load()
+        from .base import as_rgb_uint8, center_square, resize_rgb
+        img = resize_rgb(center_square(as_rgb_uint8(rgb)), self.size)
+        avatar.state["background"] = (self.torch.from_numpy(np.array(img, np.uint8)).permute(2, 0, 1)
+                                      .float().div(255).to(self.device))
+
+    MATTE_SIZE = 256                       # the coverage pass's resolution (512: 2x the cost, same look)
+
+    def _composite(self, avatar: Avatar, img, bg):
+        """The refined head (drawn over black, i.e. premultiplied) over `bg`.
+
+        The matte is the splat's coverage: the same Gaussians rasterised once
+        more with every colour channel set to 1, which gives each pixel's
+        accumulated opacity. A colour key cannot tell dark hair from the black
+        background; coverage can. Rasterised at half size (4-5 ms instead of
+        8-12 ms on the RTX 2050, no visible difference once upsampled). Faint
+        low-opacity Gaussians the refiner leaves black (a bar along the top of
+        some avatars) are gated out by the refined image's own brightness.
+        Checked on public faces (dark and light hair): no dark rim on white."""
+        torch = self.torch
+        F = torch.nn.functional
+        st = avatar.state
+        gs = dict(st["_last_gs"])
+        ones = st.get("ones_buf")
+        if ones is None or ones.shape != gs["colors"].shape:
+            ones = st["ones_buf"] = torch.ones_like(gs["colors"])
+        gs["colors"] = ones
+        cam_params = dict(self.model.cam_params)
+        cam_params["size"] = [self.MATTE_SIZE, self.MATTE_SIZE]
+        with torch.no_grad():
+            cov = self._render_gaussian(gs_params=gs, cam_matrix=st["_last_cam"],
+                                        cam_params=cam_params)["images"][:, :1].float().clamp(0, 1)
+            cov = F.interpolate(cov, size=img.shape[-2:], mode="bilinear", align_corners=False)[0]
+            a = cov * (img.amax(0, keepdim=True) / 0.02).clamp(0, 1)
+            return (img + (1 - a) * bg).clamp(0, 1)
 
     def render_features(self, avatar: Avatar, flame_params: Mapping[str, Any]):
         """FLAME + Gaussian splat -> the refiner's input: float32
@@ -323,6 +369,7 @@ class GAGAvatarRenderer:
                 xyz = st["xyz_buf"] = gs["xyz"].clone()
             xyz[:, :N_FLAME_VERTS] = pts
             gs["xyz"] = xyz
+            st["_last_gs"], st["_last_cam"] = gs, cam      # the background's coverage pass reuses them
             return self._render_gaussian(gs_params=gs, cam_matrix=cam,
                                          cam_params=self.model.cam_params)["images"]
 

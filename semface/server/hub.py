@@ -189,7 +189,43 @@ class Hub:
             self.configure(peer, msg)
         elif kind == "ping":
             peer.link.send_json({"type": "pong", "t": msg.get("t")})
+        elif kind == "translate":
+            self.translate_text(peer, msg)
         return kind
+
+    MAX_TRANSLATE = 20                    # texts per request
+    MAX_TRANSLATE_CHARS = 2000            # per text
+
+    def translate_text(self, peer: Peer, msg: dict) -> None:
+        """Text translation for chat: {"type": "translate", "id", "texts", "source", "target"}
+        -> {"type": "translation", "id", "texts", "source", "target"} on the same link, with
+        "error" (and the texts unchanged) when it can't. Runs on the MT worker, between clauses."""
+        rid = msg.get("id")
+        texts = [str(t)[:self.MAX_TRANSLATE_CHARS] for t in (msg.get("texts") or [])][:self.MAX_TRANSLATE]
+        source, target = str(msg.get("source") or ""), str(msg.get("target") or "")
+
+        def reply(out: list, error: str | None = None) -> None:
+            m = {"type": "translation", "id": rid, "texts": out, "source": source, "target": target}
+            if error:
+                m["error"] = error
+            peer.link.send_json(m)
+
+        langs = self.engine.source_languages
+        if not texts or source == target:
+            reply(texts)
+            return
+        if source not in langs or target not in langs:
+            reply(texts, "unsupported_language")
+            return
+
+        def done(fut) -> None:
+            try:
+                out, err = list(fut.result()), None
+            except Exception as exc:                # noqa: BLE001 - reported to the client
+                log.warning("chat translation failed: %s", exc)
+                out, err = texts, "failed"
+            self.loop.call_soon_threadsafe(reply, out, err)
+        self.engine.mt.submit(lambda state: state.translate(texts, source, target)).add_done_callback(done)
 
     def status(self) -> dict:
         return {

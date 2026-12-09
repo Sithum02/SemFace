@@ -27,6 +27,15 @@ not rise (0.39 -> 0.34) despite a 1.4-1.6 diagonal gain. In speech the channels
 move together, so J from those frames is confounded and its inverse amplifies
 the error. Hence --excite: J from a second pass with independent nudges.
 
+Second run (--excite 0.1, alpha 0.5, ridge 1e-2, 2 rounds): also worse, mean corr
+0.758 -> 0.744 -> 0.717; funnel slope 0.39 -> 0.32 -> 0.29, lowerDown 0.46 -> 0.30.
+The cause is not crosstalk but a non-linear loop: binned by what was sent, jaw
+gives back 0.10 -> 0.05 but 0.35 -> 0.40 (a dead zone, then overshoot), and a
+linear inverse fitted around one operating point is wrong at the others. An
+offline check agrees: a linear forward model FLAME -> MediaPipe fitted on map
+v2's 80k render pairs predicts loop gains (jaw 0.67) far from the measured ones
+(0.97). Superseded by tools/fit_map_curves.py (per-channel monotone input curves).
+
     python tools/fit_map_loop_inverse.py --map weights/arkit_to_flame/gagavatar_synth.npz \\
         --refs-from-tracked outputs/refiner/tracked_public --n-refs 8 --codes "outputs/codes_public/*.npz" \\
         --frames 400 --iters 3 --out outputs/map_v3/loopinv.npz
@@ -49,6 +58,22 @@ from semface.code.arkit_to_flame import ArkitToFlame  # noqa: E402
 from semface.code.channels import ARKIT_52, ARKIT_INDEX  # noqa: E402
 from tools.compare_maps import LOOP_KEYS, loop_summary  # noqa: E402
 from tools.fit_map_synth import TRACKED, avatar_neutral, build_avatar, closed_loop, real_codes, ref_name  # noqa: E402
+
+
+def select_refs(refs: list[str], refs_from_tracked: str | None, n_refs: int, exclude: list[str],
+                seed: int) -> list[str]:
+    """--refs plus a seeded subset of n_refs tracked avatars, skipping those whose
+    spec contains any of `exclude` (the people whose clips drive the loop)."""
+    refs = list(refs)
+    if refs_from_tracked:
+        import torch
+        files = sorted(Path(refs_from_tracked).glob("*.pt"))
+        keep = [f for f in files if not any(x in str(torch.load(f, map_location="cpu", weights_only=False)
+                                                       .get("spec", "")) for x in exclude)]
+        if n_refs and len(keep) > n_refs:
+            keep = [keep[i] for i in sorted(np.random.default_rng(seed).choice(len(keep), n_refs, False))]
+        refs += [TRACKED + str(f) for f in keep]
+    return refs
 
 
 def mirror_perm() -> np.ndarray:
@@ -119,15 +144,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     m = ArkitToFlame.load(args.map)
-    refs = list(args.refs)
-    if args.refs_from_tracked:
-        import torch
-        files = sorted(Path(args.refs_from_tracked).glob("*.pt"))
-        keep = [f for f in files if not any(x in str(torch.load(f, map_location="cpu", weights_only=False)
-                                                       .get("spec", "")) for x in args.exclude)]
-        if args.n_refs and len(keep) > args.n_refs:
-            keep = [keep[i] for i in sorted(np.random.default_rng(args.seed).choice(len(keep), args.n_refs, False))]
-        refs += [TRACKED + str(f) for f in keep]
+    refs = select_refs(args.refs, args.refs_from_tracked, args.n_refs, args.exclude, args.seed)
     code_files = sorted({f for g in args.codes for f in glob.glob(g)})
     if not refs or not code_files:
         ap.error("needs fitting avatars and --codes")
@@ -181,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
         P = compensator(J, ctrl, args.mu, args.alpha, args.max_gain, symmetric=not args.no_symmetric)
         P_total = P_total @ P
         m = ArkitToFlame((P @ m.W).astype(np.float32), m.b, m.n_exp, use_pose=m.use_pose,
-                         head_rotation=m.head_rotation, meta=dict(m.meta))
+                         head_rotation=m.head_rotation, meta=dict(m.meta), curve_x=m.curve_x, curve_y=m.curve_y)
         diag = {n: round(float(P[i, i]), 3) for i, n in enumerate(ARKIT_52) if ctrl[i] and abs(P[i, i] - 1) > 0.05}
         print(f"  step {it + 1}: {int(ctrl.sum())} channels compensated; diagonal gains {diag}")
     tracker.close()

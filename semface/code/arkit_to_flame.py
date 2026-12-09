@@ -72,12 +72,19 @@ GAZE_RAD = 0.40                               # about 23 degrees of eye rotation
 
 
 class ArkitToFlame:
-    """Linear map  y = x @ W + b,  x = blend52 (ARKit order) [+ yaw, pitch,
-    roll in radians if use_pose],  y = [expression | jaw_pose | eye_pose].
-    The head rotation is not learned: it is converted exactly from pose6."""
+    """Linear map  y = curve(x) @ W + b,  x = blend52 (ARKit order) [+ yaw,
+    pitch, roll in radians if use_pose],  y = [expression | jaw_pose | eye_pose].
+    The head rotation is not learned: it is converted exactly from pose6.
+
+    curve (optional): one monotone piecewise-linear input curve per channel,
+    knots curve_x / curve_y (52, K) on 0..1, applied before W. It undoes the
+    renderer's non-linear response, e.g. a jaw that barely moves for small
+    openings and overshoots for large ones (tools/fit_map_curves.py). Without
+    curves, or for identity rows, the map is exactly linear."""
 
     def __init__(self, W: np.ndarray, b: np.ndarray | None = None, n_exp: int = N_EXP_DEFAULT, *,
-                 use_pose: bool = False, head_rotation: str = "global", meta: dict | None = None):
+                 use_pose: bool = False, head_rotation: str = "global", meta: dict | None = None,
+                 curve_x: np.ndarray | None = None, curve_y: np.ndarray | None = None):
         W = np.asarray(W, np.float32)
         n_in = 52 + (3 if use_pose else 0)
         if W.shape != (n_in, n_exp + N_EXTRA):
@@ -90,6 +97,36 @@ class ArkitToFlame:
         self.use_pose = bool(use_pose)
         self.head_rotation = head_rotation
         self.meta = dict(meta or {})
+        self.curve_x = self.curve_y = None
+        self._curved: np.ndarray = np.zeros(0, np.int64)
+        if (curve_x is None) != (curve_y is None):
+            raise ValueError("give both curve_x and curve_y, or neither")
+        if curve_x is not None:
+            self.set_curves(curve_x, curve_y)
+
+    def set_curves(self, curve_x: np.ndarray, curve_y: np.ndarray) -> None:
+        cx = np.asarray(curve_x, np.float32)
+        cy = np.asarray(curve_y, np.float32)
+        if cx.ndim != 2 or cx.shape[0] != 52 or cx.shape != cy.shape or cx.shape[1] < 2:
+            raise ValueError(f"curve_x/curve_y must both be (52, K>=2), got {cx.shape} and {cy.shape}")
+        if not (np.all(np.diff(cx, axis=1) > 0) and np.all(np.diff(cy, axis=1) >= 0)):
+            raise ValueError("curves must be increasing (x strictly, y monotone)")
+        if not np.all(np.isfinite(cx)) or not np.all(np.isfinite(cy)):
+            raise ValueError("curves must be finite")
+        self.curve_x, self.curve_y = cx, cy
+        self._curved = np.flatnonzero(np.abs(cy - cx).max(axis=1) > 1e-6)
+
+    def apply_curves(self, blend: np.ndarray) -> np.ndarray:
+        """(..., 52) -> (..., 52): each curved channel through its curve.
+        Past the last knot the curve continues with slope 1."""
+        if not len(self._curved):
+            return blend
+        out = np.array(blend, np.float32, copy=True)
+        for c in self._curved:
+            x, kx, ky = out[..., c], self.curve_x[c], self.curve_y[c]
+            y = np.interp(x, kx, ky)
+            out[..., c] = np.where(x > kx[-1], ky[-1] + (x - kx[-1]), np.where(x < kx[0], ky[0] + (x - kx[0]), y))
+        return out
 
     # ── constructors ─────────────────────────────────────────────────────────
 
@@ -158,23 +195,26 @@ class ArkitToFlame:
             return cls.from_emage(p, **kw)
         with np.load(p, allow_pickle=False) as z:
             meta = json.loads(str(z["meta"])) if "meta" in z.files else {}
+            curves = (z["curve_x"], z["curve_y"]) if "curve_x" in z.files else (None, None)
             m = cls(z["W"], z["b"], int(z["n_exp"]), use_pose=bool(z["use_pose"]),
-                    head_rotation=str(z["head_rotation"]), meta=meta)
+                    head_rotation=str(z["head_rotation"]), meta=meta, curve_x=curves[0], curve_y=curves[1])
         n_exp = kw.get("n_exp")
         return m.with_n_exp(n_exp) if n_exp else m
 
     def save(self, path: str | Path) -> Path:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
+        extra = {} if self.curve_x is None else {"curve_x": self.curve_x, "curve_y": self.curve_y}
         np.savez(p, W=self.W, b=self.b, n_exp=np.int64(self.n_exp), use_pose=np.bool_(self.use_pose),
-                 head_rotation=np.str_(self.head_rotation), meta=np.str_(json.dumps(self.meta)))
+                 head_rotation=np.str_(self.head_rotation), meta=np.str_(json.dumps(self.meta)), **extra)
         return p
 
     def with_n_exp(self, n_exp: int) -> "ArkitToFlame":
         """Truncate or zero-pad the expression part (same FLAME version only)."""
         W = np.concatenate([_fit_width(self.W[:, :self.n_exp], n_exp), self.W[:, self.n_exp:]], axis=1)
         b = np.concatenate([_fit_width(self.b[None, :self.n_exp], n_exp)[0], self.b[self.n_exp:]])
-        return ArkitToFlame(W, b, n_exp, use_pose=self.use_pose, head_rotation=self.head_rotation, meta=self.meta)
+        return ArkitToFlame(W, b, n_exp, use_pose=self.use_pose, head_rotation=self.head_rotation, meta=self.meta,
+                            curve_x=self.curve_x, curve_y=self.curve_y)
 
     # ── apply ────────────────────────────────────────────────────────────────
 
@@ -191,7 +231,7 @@ class ArkitToFlame:
         blend = blend.reshape(-1, 52)
         pose = np.zeros((blend.shape[0], 6), np.float32) if pose6 is None else \
             np.asarray(pose6, np.float32).reshape(-1, 6)
-        y = self.features(blend, pose) @ self.W + self.b
+        y = self.features(self.apply_curves(blend), pose) @ self.W + self.b
         R = euler_to_matrix(pose[:, 0], pose[:, 1], pose[:, 2]).astype(np.float32)
         aa = matrix_to_axis_angle(R).astype(np.float32)
         zero3 = np.zeros_like(aa)

@@ -260,6 +260,8 @@ class AudioRelay:
         self._dc = None                                 # its "voice" channel, once open
         self._rtc_notified = False
         self._rtc_task = None
+        self._tr_id = 0
+        self._tr_pending: dict = {}                     # request id -> callback (chat translation)
 
     # ── lifecycle (event loop thread) ────────────────────────────────────────
 
@@ -418,6 +420,47 @@ class AudioRelay:
 
     # ── mic -> server (mic thread) ───────────────────────────────────────────
 
+    def request_translation(self, texts: list, source: str, target: str,
+                            callback: Callable[[Optional[list]], None], timeout_s: float = 15.0) -> bool:
+        """Chat: have the voice server translate `texts`. `callback(list or None)`
+        runs on the event loop thread (None: no answer, e.g. an older server).
+        Any thread; False if not connected."""
+        ws, loop = self._ws, self.loop
+        if ws is None or loop is None or not self.connected.is_set():
+            return False
+        self._tr_id += 1
+        rid = self._tr_id
+        msg = json.dumps({"type": "translate", "id": rid, "texts": list(texts), "source": source,
+                          "target": target})
+
+        def send():
+            self._tr_pending[rid] = callback
+            asyncio.ensure_future(ws.send_str(msg))
+            loop.call_later(timeout_s, self._translation_done, rid, None)
+        loop.call_soon_threadsafe(send)
+        return True
+
+    def _translation_done(self, rid, texts) -> None:
+        cb = self._tr_pending.pop(rid, None)
+        if cb is not None:
+            try:
+                cb(texts)
+            except Exception:
+                log.exception("translation callback failed")
+
+    def rejoin(self, peer_id: str) -> None:
+        """Our signaling id changed (rejoined after a server restart): the
+        voice server must know us by the new one. Event loop thread."""
+        self.peer_id = peer_id
+        ws = self._ws
+        if ws is not None:
+            asyncio.ensure_future(ws.close())       # run() reconnects with the new id
+
+    def set_mic_rate(self, rate: int) -> None:
+        """A different microphone (settings): resample from its rate from now on."""
+        self.mic_rate = int(rate)
+        self._resampler = None
+
     def send_mic(self, pcm: np.ndarray, t_ms: int):
         """One mic chunk at `mic_rate`, `t_ms` being the sender-clock time of its
         first sample. Called on the audio thread: encodes and hands off, never blocks."""
@@ -490,5 +533,7 @@ class AudioRelay:
                 log.info("[%s] heard: %s", speaker, translation)
             if speaker and translation and self.on_caption is not None:
                 self.on_caption(speaker, ev.get("utterance", 0), translation)
+        elif kind == "translation":
+            self._translation_done(ev.get("id"), None if ev.get("error") else ev.get("texts"))
         elif kind == "joined":
             log.info("voice relay joined room %r", ev.get("room"))

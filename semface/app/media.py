@@ -305,6 +305,9 @@ class SpeakerMixer:
         sd = _sd()
         self.sample_rate = sample_rate
         self._cap = int(sample_rate * buffer_seconds)
+        # Called on the audio thread with every block as played (the echo
+        # canceller's far-end reference). Keep it quick; it must not block.
+        self.on_played: Optional[Callable[[np.ndarray], None]] = None
         self._buffers: dict[str, np.ndarray] = {}
         self._lock = threading.Lock()
         self.underruns = 0
@@ -328,6 +331,12 @@ class SpeakerMixer:
             self.underruns += 1
         np.clip(mix, -1.0, 1.0, out=mix)
         outdata[:, 0] = mix
+        hook = self.on_played
+        if hook is not None:
+            try:
+                hook(mix)
+            except Exception:                       # never take the audio thread down
+                pass
 
     def push(self, peer_id: str, pcm: np.ndarray, cap_s: Optional[float] = None):
         """Queue audio for one source. `cap_s` overrides the buffer limit for
@@ -533,6 +542,12 @@ class MotionJitterBuffer:
                 self._released_t_ms = due.t_ms
                 self.superseded += taken - 1
             return due
+
+    def peek_next(self) -> Any:
+        """The item that will be due next (still waiting), or None. For
+        drawing in between: the code shown now blends toward it."""
+        with self._lock:
+            return self._q[0] if self._q else None
 
     def __len__(self) -> int:
         with self._lock:

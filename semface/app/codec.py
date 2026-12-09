@@ -26,6 +26,7 @@ import bisect
 import importlib
 import logging
 import threading
+import time
 from typing import Any, Callable, Optional
 
 import numpy as np
@@ -161,8 +162,11 @@ class SenderCodec:
         self.no_face_repeat_ms = no_face_repeat_ms
         # Expression is sent relative to your neutral face (semface/code/calibration.py).
         self.calibration = calibration
+        # Expressiveness and eye contact (expression.ExpressionShaper), after calibration.
+        self.shaper: Optional[Callable] = None
         self.seq = 0
         self.last_code: Optional[SemanticCode] = None
+        self.last_raw: Optional[SemanticCode] = None   # last_code before calibration
         self.last_size = 0
         self._need_key = True
         self._face = True
@@ -190,8 +194,11 @@ class SenderCodec:
         t_ms = int(t_ms) & _MASK
         if code is None:
             code = SemanticCode.empty(t_ms)
-        elif self.calibration is not None and not code.no_face:
+        self.last_raw = code                        # before calibration (re-calibrating needs it)
+        if self.calibration is not None and not code.no_face:
             code = self.calibration.apply_code(code)
+        if self.shaper is not None and not code.no_face:
+            code = self.shaper(code, time.monotonic())
         code.t_ms = t_ms
         code.flags &= ~FLAG_KEYFRAME
         self.last_code = code
@@ -362,6 +369,16 @@ class ReceiverCodec:
         self.lost = 0
         self.received = 0
         self.mouth_received = 0
+        # Smooth motion: draw between received codes (expression.interpolate),
+        # re-rendering every `interp_ms` while the next code is already here.
+        self.interpolate = False
+        self.interp_ms = 1000.0 / 60
+        # Natural motion (motion.NaturalMotion): draw a displayed face that
+        # always moves like a real head instead of the received codes as they
+        # are. None = off: the received codes, with no added delay.
+        self.motion = None
+        self.interp_alpha = 0.0
+        self.background: Optional[np.ndarray] = None   # RGB the face is drawn over (renderer permitting)
         self._serial = 0
         self._last_key = None
 
@@ -396,9 +413,23 @@ class ReceiverCodec:
                     self.renderer.attach_student(avatar, refiner)
                 except ValueError as exc:
                     log.warning("ignoring the peer's personal refiner: %s", exc)
+            if self.background is not None and hasattr(self.renderer, "set_background"):
+                self.renderer.set_background(avatar, self.background)
         self.avatar, self.reference_frames = avatar, frames
         self.reference_bgr = np.ascontiguousarray(frames[0][..., ::-1])
         self._last_key = None                       # draw the new face at once
+
+    def set_background(self, rgb: Optional[np.ndarray]) -> bool:
+        """Draw this face over `rgb` (None: as the renderer draws it). False if
+        the renderer can't (it then keeps its own background)."""
+        self.background = rgb
+        if not hasattr(self.renderer, "set_background"):
+            return False
+        if self.avatar is not None:
+            with self.render_lock:
+                self.renderer.set_background(self.avatar, rgb)
+            self._last_key = None                   # redraw with it
+        return True
 
     def on_packet(self, buf: bytes) -> Optional[SemanticCode]:
         """One motion packet from the peer: decode it and queue it for its
@@ -464,8 +495,19 @@ class ReceiverCodec:
             self._serial += 1
         code = self.code
         self.mouth_weight = 0.0
+        self.interp_alpha = 0.0
         if code is None or code.no_face or t_ms is None:
             return code
+        if self.interpolate:
+            nxt = self.jitter.peek_next()
+            if nxt is not None and not nxt.no_face:
+                span = diff_t_ms(nxt.t_ms, code.t_ms)
+                if 0 < span <= 200:                 # a gap (lost codes, a pause) is not bridged
+                    from .expression import interpolate
+                    alpha = min(1.0, max(0.0, diff_t_ms(int(t_ms) & 0xFFFFFFFF, code.t_ms) / span))
+                    if alpha > 0.0:
+                        self.interp_alpha = alpha
+                        code = interpolate(code, nxt, alpha)
         sample = self.mouth.sample(t_ms)
         if sample is None:
             return code
@@ -474,12 +516,19 @@ class ReceiverCodec:
         return merge_mouth(code, art, weight)
 
     def frame_for(self, t_ms: Optional[float], slack_ms: float = 10.0,
-                  only_if_changed: bool = False) -> Optional[np.ndarray]:
+                  only_if_changed: bool = False, *, now: Optional[float] = None,
+                  cam_off: bool = False, voice: float = 0.0) -> Optional[np.ndarray]:
         """Render the face for playhead `t_ms`. Returns the renderer's RGB frame,
         or None when there is nothing to draw (no avatar or code yet, no face,
-        or - with only_if_changed - nothing new since the last frame)."""
+        or - with only_if_changed - nothing new since the last frame).
+
+        With Natural motion on, `now` (perf_counter s), `cam_off` and `voice`
+        (their loudness, 0..1) drive the displayed face; it is drawn whenever
+        it moves visibly, including while held."""
         if self.avatar is None:
             return None
+        if self.motion is not None:
+            return self._frame_natural(t_ms, slack_ms, only_if_changed, now, cam_off, voice)
         code = self.code_for(t_ms, slack_ms)
         if code is None or code.no_face:
             return None
@@ -488,6 +537,8 @@ class ReceiverCodec:
         step = None
         if self.mouth_weight > 0.0 and t_ms is not None:
             step = int(t_ms // self.mouth_step_ms)
+        if self.interp_alpha > 0.0 and t_ms is not None:
+            step = (step, int(t_ms // self.interp_ms))
         key = (self._serial, step, id(self.avatar))
         if only_if_changed and key == self._last_key:
             return None
@@ -495,6 +546,42 @@ class ReceiverCodec:
         with self.render_lock:
             frame = self.renderer.render(avatar, code)
         self._last_key = key
+        self.last_code = code
+        self.last_frame_bgr = to_display_bgr(frame)
+        return frame
+
+    def _frame_natural(self, t_ms, slack_ms, only_if_changed, now, cam_off, voice):
+        from .motion import changed
+        nm = self.motion
+        # The display runs ~lag_ms behind what it follows, so follow the code
+        # due that much later: lips stay in sync with the voice.
+        ahead = None if t_ms is None else t_ms + nm.lag_ms
+        serial = self._serial
+        target = self.code_for(ahead, slack_ms)
+        fresh = self._serial != serial
+        shown = nm.update(target, time.perf_counter() if now is None else now, fresh=fresh,
+                          raw=self.code, cam_off=cam_off, voice=voice)
+        if shown is None:
+            return None
+        key = ("natural", id(self.avatar))
+        if only_if_changed and key == self._last_key and not changed(shown, self.last_code):
+            return None
+        avatar = self.avatar
+        with self.render_lock:
+            frame = self.renderer.render(avatar, shown)
+        self._last_key = key
+        self.last_code = shown
+        self.last_frame_bgr = to_display_bgr(frame)
+        return frame
+
+    def render_code(self, code: SemanticCode) -> Optional[np.ndarray]:
+        """Draw an explicit code (idle motion while the peer's camera is off)."""
+        avatar = self.avatar
+        if avatar is None:
+            return None
+        with self.render_lock:
+            frame = self.renderer.render(avatar, code)
+        self._last_key = None                       # the next real code redraws
         self.last_code = code
         self.last_frame_bgr = to_display_bgr(frame)
         return frame

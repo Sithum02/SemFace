@@ -107,3 +107,34 @@ def test_routing():
 if __name__ == "__main__":
     test_routing()
     print("ok   test_routing")
+
+
+def test_chat_translation():
+    """{"type": "translate"} -> {"type": "translation"} on the asker's link (stub MT: "[es] ...")."""
+    engine = _engine()
+
+    async def scenario():
+        hub = Hub(engine, asyncio.get_running_loop())
+        a = FakeLink()
+        pa = hub.join("r", "A", "Alice", "en", "es", a)
+        a.json.clear()
+        hub.on_control(pa, {"type": "translate", "id": 7, "texts": ["Hello", "See you"], "source": "en",
+                            "target": "es"})
+        for _ in range(200):
+            if a.json:
+                break
+            await asyncio.sleep(0.01)
+        (m,) = a.json
+        assert m == {"type": "translation", "id": 7, "texts": ["[es] Hello", "[es] See you"],
+                     "source": "en", "target": "es"}
+        a.json.clear()
+        hub.on_control(pa, {"type": "translate", "id": 8, "texts": ["Hi"], "source": "en", "target": "en"})
+        assert a.json == [{"type": "translation", "id": 8, "texts": ["Hi"], "source": "en", "target": "en"}]
+        a.json.clear()
+        hub.on_control(pa, {"type": "translate", "id": 9, "texts": ["Hi"], "source": "en", "target": "xx"})
+        assert a.json[0]["error"] == "unsupported_language" and a.json[0]["texts"] == ["Hi"]
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        engine.stop()
