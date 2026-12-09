@@ -88,6 +88,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--steps", type=int, default=2500, help="fine-tune steps (~0.34 s each on the RTX 2050)")
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--w-id", type=float, default=0.0,
+                    help="ArcFace identity loss weight while fine-tuning (0 = off; the shared v4_id used 0.1)")
     ap.add_argument("--pairs", default=str(POOL_V2 if POOL_V2.is_file() else ""),
                     help="FLAME code pool (default: map v2's, else train.py's default)")
     ap.add_argument("--out-root", default=str(OUT_ROOT))
@@ -123,10 +125,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             "--init", str(student), "--lr", str(args.lr), "--warmup", str(min(100, args.steps // 10)),
             "--steps", str(args.steps), "--batch", str(args.batch), "--buffer", "64", "--fresh", "2",
             "--teacher-chunk", "1", "--val", "8", "--log-every", "100", "--ckpt-every", str(args.steps),
-            "--sample-every", str(args.steps), "--run-dir", str(out / "run"), "--out", str(out / "refiner.pt")])
+            "--sample-every", str(args.steps), "--run-dir", str(out / "run"), "--out", str(out / "refiner.pt"),
+            *(["--w-id", str(args.w_id)] if args.w_id > 0 else [])])
     _free_gpu()
     after = check(out / "refiner.pt", "personal") if args.check else None
-    report = {"name": args.name, "student": student.name, "steps": args.steps, "minutes": round((time.time() - t0) / 60, 1),
+    report = {"name": args.name, "student": student.name, "steps": args.steps, "lr": args.lr, "w_id": args.w_id,
+              "minutes": round((time.time() - t0) / 60, 1),
               "shared": before, "personal": after}
     (out / "report.json").write_text(json.dumps(report, indent=2))
     if before and after:

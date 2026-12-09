@@ -470,8 +470,16 @@ class ReplayBuffer:
         f, t = self.source.batch(n, rng)
         if self.feats is None:
             pin = self.device == "cpu" and torch.cuda.is_available()
-            self.feats = torch.empty((self.size, *f.shape[1:]), dtype=f.dtype, device=self.device, pin_memory=pin)
-            self.target = torch.empty((self.size, *t.shape[1:]), dtype=t.dtype, device=self.device, pin_memory=pin)
+            try:
+                self.feats = torch.empty((self.size, *f.shape[1:]), dtype=f.dtype, device=self.device, pin_memory=pin)
+                self.target = torch.empty((self.size, *t.shape[1:]), dtype=t.dtype, device=self.device, pin_memory=pin)
+            except RuntimeError:
+                if not pin:
+                    raise
+                # Windows refuses large pinned (page-locked) blocks when RAM is short, with a
+                # "CUDA out of memory" error; ordinary memory only makes the copies slower.
+                self.feats = torch.empty((self.size, *f.shape[1:]), dtype=f.dtype, device=self.device)
+                self.target = torch.empty((self.size, *t.shape[1:]), dtype=t.dtype, device=self.device)
         for k in range(n):
             self.feats[self.cursor].copy_(f[k])
             self.target[self.cursor].copy_(t[k])

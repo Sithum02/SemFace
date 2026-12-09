@@ -372,3 +372,16 @@ python -m semface.app.client ... --avatar weights\personal\me\avatar.pt --my-ref
 - Receivers attach it to that peer's avatar (`GAGAvatarRenderer.attach_student`). Your own preview uses it too. A receiver that cannot use it, or a bad item, falls back to the shared student.
 - Changing your reference during a call turns it off, because it belongs to the old face.
 - Privacy: `weights/` is git-ignored. Your face goes nowhere it did not go before (the peer already gets your reference).
+- `--w-id 0.1` adds the ArcFace identity loss while fine-tuning (as in the shared v4_id); off by default. `--student` picks the starting student (base or base5; the preset follows the checkpoint).
+
+**Recipe study on the friend's RTX 4060 (9 Dec, running).** `tools/make_4060_job.py --zip` builds `outputs/kit_4060_job.zip` (~240 MB). It is unzipped inside the friend's 4060 kit and reuses the kit's Python, GAGAvatar and DINOv2. It runs five recipes on five public faces (the four public hold-outs and s42), resumable, in about 3–4 h, and returns `results_4060.zip` with a summary table:
+
+| setting | start | steps | identity loss |
+|---|---|---|---|
+| A (today's recipe) | base (v4_id) | 2,500 | – |
+| B | base5 (v3_base5, step 183k) | 2,500 | – |
+| C | base5 | 2,500 | 0.1 |
+| E | base (v4_id) | 2,500 | 0.1 |
+| D | base5 | 7,500 | 0.1 |
+
+The winner becomes the recipe for the demo avatars (the user's, the friend's and s42).
