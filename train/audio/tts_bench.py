@@ -208,7 +208,8 @@ def asr(args) -> None:
 
 
 def score(args) -> None:
-    """WER/CER of the transcripts, WavLM-SV speaker similarity to the reference clip, UTMOS."""
+    """WER/CER of the transcripts, speaker similarity to the reference clip (WavLM-SV; ECAPA-TDNN too when
+    speechbrain is installed: WavLM-SV saturates at 0.94-0.98 on these clips), UTMOS."""
     import jiwer
     import torch
     import torchaudio
@@ -219,10 +220,21 @@ def score(args) -> None:
         torch.set_num_threads(args.threads)
     sv = WavLMForXVector.from_pretrained("microsoft/wavlm-base-plus-sv").to(dev).eval()
     mos = torch.hub.load("tarepan/SpeechMOS:v1.2.0", "utmos22_strong", trust_repo=True).to(dev).eval()
+    try:
+        from speechbrain.inference.speaker import EncoderClassifier
+        ecapa = EncoderClassifier.from_hparams("speechbrain/spkrec-ecapa-voxceleb", run_opts={"device": dev},
+                                               savedir=str(Path(args.out) / "_ecapa"))
+    except Exception as e:  # noqa: BLE001
+        print("no ECAPA:", type(e).__name__, e, flush=True)
+        ecapa = None
 
     def load16(path):
         w, sr = torchaudio.load(str(path))
         return torchaudio.functional.resample(w.mean(0), sr, 16000)
+
+    @torch.no_grad()
+    def ecapa_emb(w):
+        return torch.nn.functional.normalize(ecapa.encode_batch(w[None].to(dev)).flatten(), dim=0)
 
     @torch.no_grad()
     def emb(w):
@@ -237,16 +249,20 @@ def score(args) -> None:
         for lang, ps in pairs.items():
             refs_t = [normalize(p["text"]) for p in ps]
             hyp_t = [normalize(h) for h in hyps[lang]]
-            sims, moses = [], []
+            sims, esims, moses = [], [], []
             for p in ps:
                 g = load16(d / lang / f"{p['k']:03d}.wav")
                 r = load16(Path(args.fleurs) / lang / p["ref_file"])
                 sims.append(float(emb(g) @ emb(r)))
+                if ecapa is not None:
+                    esims.append(float(ecapa_emb(g) @ ecapa_emb(r)))
                 with torch.no_grad():
                     moses.append(float(mos(g[None].to(dev), 16000)))
             table.setdefault(d.name, {})[lang] = {
                 "wer": round(100 * jiwer.wer(refs_t, hyp_t), 2), "cer": round(100 * jiwer.cer(refs_t, hyp_t), 2),
                 "spk_sim": round(sum(sims) / len(sims), 4), "utmos": round(sum(moses) / len(moses), 3), **timing.get(lang, {})}
+            if esims:
+                table[d.name][lang]["ecapa_sim"] = round(sum(esims) / len(esims), 4)
         print(d.name, json.dumps(table[d.name]), flush=True)
     (Path(args.out) / "summary.json").write_text(json.dumps(table, indent=2))
 
@@ -263,15 +279,18 @@ def kaggle_main() -> None:
 
 
 def main() -> None:
+    global N_PER_LANG
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("step", choices=("generate", "asr", "score"))
     ap.add_argument("--model", nargs="+", choices=sorted(MODELS), help="generate: one or more, in turn")
     ap.add_argument("--out", default="outputs/audio/tts_bench")
     ap.add_argument("--fleurs", default="/mnt/pasindu_drive/semface_audio/fleurs")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--n", type=int, default=N_PER_LANG, help="generate: sentences per language (30 = the first runs)")
     ap.add_argument("--device", default="cuda", help="asr/score: cuda or cpu (int8 Whisper) when the GPUs are full")
     ap.add_argument("--threads", type=int, default=8, help="CPU threads for --device cpu")
     args = ap.parse_args()
+    N_PER_LANG = args.n
     if args.step == "generate":
         for m in args.model:
             generate(argparse.Namespace(**{**vars(args), "model": m}))

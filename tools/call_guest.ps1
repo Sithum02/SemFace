@@ -19,7 +19,7 @@ param([Parameter(Mandatory = $true)][string]$Server, [switch]$Audio, [string]$Av
       [string]$Name = "Guest", [string]$Room = "fyp", [switch]$Teacher,
       [string]$Hear = "original", [string]$Speaks = "en",
       [ValidateSet("auto", "direct", "relay")][string]$Transport = "auto",
-      [string]$Python = "", [switch]$DryRun, [switch]$NoPersonal, [switch]$Lobby)
+      [string]$Python = "", [switch]$DryRun, [switch]$NoPersonal, [switch]$Lobby, [int]$Measure = 0)
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $kit = Split-Path $repo -Parent
@@ -72,6 +72,11 @@ elseif (-not $Teacher) {
 if ((-not $NoPersonal) -and (Test-Path $personal)) { $a += @("--my-refiner", $personal); Write-Host "personal refiner: $personal" }
 # measured 7 Dec on the RTX 4060: GAGAvatar's own refiner runs 24 fps in fp32 but 19.6 in fp16
 if ($Teacher) { $a += "--no-fp16" }
+if ($Measure -gt 0) {   # paper gap 7: no window; fps, capture-to-drawn latency (clock offset from pings) and kbps to JSON
+  $stats = Join-Path $repo ("outputs\call_stats\" + $Name + "_" + (Get-Date -Format "yyyyMMdd_HHmmss") + ".json")
+  $a += @("--headless", "--duration", "$Measure", "--stats-json", $stats)
+  Write-Host "measuring for $Measure s without a window; summary -> $stats"
+}
 if ($DryRun) { Write-Host "$py $($a -join ' ')"; Write-Host "TORCH_HOME=$env:TORCH_HOME"; return }
 Write-Host "Look at the screen with a relaxed face for the first second (neutral calibration)."
 & $py @a

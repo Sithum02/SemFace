@@ -3,6 +3,7 @@
 #   powershell -ExecutionPolicy Bypass -File tools\call_host.ps1 -Audio              # + plain audio, local relay (no translation)
 #   powershell -ExecutionPolicy Bypass -File tools\call_host.ps1 -Relay -Hear es     # + TRANSLATED audio via the GPU server
 #   ... -Lobby      open the lobby first (name, room, avatar), then the green room ('Join now')
+#   ... -Measure 120   run 120 s without a window and write fps/latency/kbps to outputs\call_stats\ (paper)
 # -Relay opens an SSH tunnel (ssh fyp-gpu) on 0.0.0.0:8770, so the guest reaches the server relay through
 # this laptop and the key never leaves it. Start the relay on the server first (setup/server.md section 8, --delay 7).
 # Both laptops must be on the same Wi-Fi or phone hotspot. Run tools\call_firewall.ps1 -Ports once first (admin).
@@ -12,7 +13,7 @@
 # is used automatically: you appear as that photo's avatar and the guest draws you with it. -NoPersonal turns it off.
 param([switch]$Audio, [switch]$Relay, [string]$Hear = "original", [string]$Speaks = "en",
       [string]$Name = "Host", [string]$Prefix = "", [string]$Room = "fyp", [switch]$NoPreviewSelf,
-      [switch]$Teacher, [string]$Me = "me", [switch]$NoPersonal, [switch]$Lobby)
+      [switch]$Teacher, [string]$Me = "me", [switch]$NoPersonal, [switch]$Lobby, [int]$Measure = 0)
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 Set-Location $repo
@@ -62,5 +63,10 @@ $personal = Join-Path $repo "weights\personal\$Me"
 if ((-not $NoPersonal) -and (Test-Path "$personal\avatar.pt") -and (Test-Path "$personal\refiner.pt")) {
   $a += @("--avatar", "$personal\avatar.pt", "--my-refiner", "$personal\refiner.pt")
   Write-Host "personal refiner: $personal (you appear as its photo; -NoPersonal to turn off)"
+}
+if ($Measure -gt 0) {   # paper gap 7: no window; fps, capture-to-drawn latency (clock offset from pings) and kbps to JSON
+  $stats = Join-Path $repo ("outputs\call_stats\" + $Name + "_" + (Get-Date -Format "yyyyMMdd_HHmmss") + ".json")
+  $a += @("--headless", "--duration", "$Measure", "--stats-json", $stats)
+  Write-Host "measuring for $Measure s without a window; summary -> $stats"
 }
 & $py @a
