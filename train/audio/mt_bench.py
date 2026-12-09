@@ -94,7 +94,9 @@ class Backbone:
             [{"role": "user", "content": f"Translate the following segment into {LANGS[tgt][1]}, "
                                          f"without additional explanation.\n\n{s}"}],
             tokenize=False, add_generation_prompt=True) for s in chunk]
-        enc = tok(prompts, return_tensors="pt", padding=True, add_special_tokens=False).to(self.device)
+        tok.padding_side = "left"   # a decoder-only model continues from the right end of each row
+        enc = tok(prompts, return_tensors="pt", padding=True, add_special_tokens=False,
+                  return_token_type_ids=False).to(self.device)
         ids = model.generate(**enc, max_new_tokens=256, do_sample=False, num_beams=1,
                              pad_token_id=tok.pad_token_id or tok.eos_token_id)
         return tok.batch_decode(ids[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)
@@ -116,25 +118,40 @@ def bench_model(name: str, args) -> dict:
     res: dict = {"model": name, "repo": repo, "dtype": str(dtype), "beams": args.beams, "directions": {}}
     torch.cuda.reset_peak_memory_stats()
     for s, t in DIRECTIONS:
-        src, refs = flores[s][:args.limit or None], flores[t][:args.limit or None]
-        t0 = time.time()
-        hyps = bb.translate(src, s, t, args.batch)
-        wall = time.time() - t0
-        (hyp_dir / f"{s}-{t}.txt").write_text("\n".join(h.replace("\n", " ") for h in hyps) + "\n", encoding="utf-8")
-        # one sentence at a time, as the relay translates each finished clause
-        one = src[:args.single]
-        torch.cuda.synchronize()
-        t1 = time.time()
-        for x in one:
-            bb.translate([x], s, t, 1)
-        torch.cuda.synchronize()
-        ms = (time.time() - t1) / max(1, len(one)) * 1000
-        res["directions"][f"{s}-{t}"] = {**score(hyps, refs, t), "batch_s": round(wall, 1), "ms_per_sentence": round(ms, 1)}
-        print(f"{name} {s}->{t}: {res['directions'][f'{s}-{t}']}", flush=True)
+        if not args.conv_only:
+            src, refs = flores[s][:args.limit or None], flores[t][:args.limit or None]
+            t0 = time.time()
+            hyps = bb.translate(src, s, t, args.batch)
+            wall = time.time() - t0
+            (hyp_dir / f"{s}-{t}.txt").write_text("\n".join(h.replace("\n", " ") for h in hyps) + "\n", encoding="utf-8")
+            # one sentence at a time, as the relay translates each finished clause
+            one = src[:args.single]
+            torch.cuda.synchronize()
+            t1 = time.time()
+            for x in one:
+                bb.translate([x], s, t, 1)
+            torch.cuda.synchronize()
+            ms = (time.time() - t1) / max(1, len(one)) * 1000
+            res["directions"][f"{s}-{t}"] = {**score(hyps, refs, t), "batch_s": round(wall, 1), "ms_per_sentence": round(ms, 1)}
+            print(f"{name} {s}->{t}: {res['directions'][f'{s}-{t}']}", flush=True)
+        if args.conv:   # conversational held-out pairs (mt_finetune.py --write-holdout), never trained on
+            f = Path(args.conv) / f"conv_{s}-{t}.tsv"
+            rev = not f.is_file()
+            rows = [l.split("\t") for l in (Path(args.conv) / (f"conv_{t}-{s}.tsv" if rev else f.name))
+                    .read_text(encoding="utf-8").splitlines() if "\t" in l][:args.conv_n]
+            src_c, ref_c = ([r[1] for r in rows], [r[0] for r in rows]) if rev else ([r[0] for r in rows], [r[1] for r in rows])
+            hyps_c = bb.translate(src_c, s, t, args.batch)
+            (hyp_dir / f"conv_{s}-{t}.txt").write_text("\n".join(h.replace("\n", " ") for h in hyps_c) + "\n", encoding="utf-8")
+            res.setdefault("conv", {})[f"{s}-{t}"] = score(hyps_c, ref_c, t)
+            print(f"{name} {s}->{t} conversational: {res['conv'][f'{s}-{t}']}", flush=True)
     res["params_m"] = round(bb.params() / 1e6, 1)
     res["peak_gb"] = round(torch.cuda.max_memory_allocated() / 2**30, 2)
     d = res["directions"].values()
-    res["mean"] = {k: round(sum(x[k] for x in d) / len(DIRECTIONS), 2) for k in ("bleu", "chrf++", "ms_per_sentence")}
+    if d:
+        res["mean"] = {k: round(sum(x[k] for x in d) / len(DIRECTIONS), 2) for k in ("bleu", "chrf++", "ms_per_sentence")}
+    if "conv" in res:
+        res["mean_conv"] = {k: round(sum(x[k] for x in res["conv"].values()) / len(res["conv"]), 2) for k in ("bleu", "chrf++")}
+        res["conv_n"] = args.conv_n
     return res
 
 
@@ -171,13 +188,27 @@ def main() -> None:
     ap.add_argument("--limit", type=int, default=0, help="first N sentences only (a quick check)")
     ap.add_argument("--fp32", action="store_true")
     ap.add_argument("--comet", action="store_true", help="only add COMET-22 to the saved results")
+    ap.add_argument("--extra", nargs="*", default=[], metavar="NAME=KIND:PATH",
+                    help="also a local model, e.g. nllb13-ft=nllb:outputs/audio/mt_ft/nllb13/last")
+    ap.add_argument("--conv", default="", help="folder with conv_<pair>.tsv: also score conversational held-out text")
+    ap.add_argument("--conv-n", type=int, default=1000)
+    ap.add_argument("--conv-only", action="store_true",
+                    help="with --conv: only the conversational scores, added to a model's existing results")
     args = ap.parse_args()
+    if args.conv_only and not args.conv:
+        ap.error("--conv-only needs --conv")
+    for e in args.extra:
+        name, _, spec = e.partition("=")
+        kind, _, path = spec.partition(":")
+        MODELS[name] = (kind, path)
+        args.models.append(name)
     Path(args.out).mkdir(parents=True, exist_ok=True)
     if args.comet:
         return comet(args)
     for name in args.models:
         js = Path(args.out) / f"{name}.json"
-        if js.is_file() and not args.limit:
+        old = json.loads(js.read_text()) if js.is_file() else None
+        if old and not args.limit and (not args.conv_only or "conv" in old):
             print(f"{name}: done before, skipped", flush=True)
             continue
         try:
@@ -186,8 +217,11 @@ def main() -> None:
             print(f"{name}: FAILED {type(e).__name__}: {e}", flush=True)
             torch.cuda.empty_cache()
             continue
+        if args.conv_only and old:
+            res = {**old, "conv": res["conv"], "mean_conv": res["mean_conv"], "conv_n": res["conv_n"]}
         js.write_text(json.dumps(res, indent=2))
-        print(f"{name}: mean {res['mean']}, {res['params_m']} M params, peak {res['peak_gb']} GB", flush=True)
+        print(f"{name}: mean {res.get('mean')}, conv {res.get('mean_conv')}, {res['params_m']} M params, "
+              f"peak {res['peak_gb']} GB", flush=True)
         torch.cuda.empty_cache()
 
 

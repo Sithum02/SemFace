@@ -229,8 +229,40 @@ def supported(tts) -> bool:
     return (
         torch.cuda.is_available()
         and talker.device.type == "cuda"
-        and talker.dtype in (torch.bfloat16, torch.float32)
+        and (talker.dtype in (torch.bfloat16, torch.float32) or float16_talker(tts))
     )
+
+
+def float16_talker(tts) -> bool:
+    """Whether `use_float16_talker` was applied (float16 talker layers, float32 code predictor)."""
+    talker = tts.model.talker
+    return talker.model.layers[0].mlp.down_proj.weight.dtype == torch.float16 and talker.code_predictor.dtype == torch.float32
+
+
+def use_float16_talker(tts) -> None:
+    """Run the 28-layer talker in float16 and keep the code predictor in float32 (load the model in float32).
+
+    For GPUs without native bfloat16 (Turing: the server's Quadro RTX 6000/5000, T4), where the whole
+    model otherwise runs in float32. Plain float16 fails because of the code predictor, not the talker:
+    measured on the 0.6B model (9 Dec), the code predictor's residual stream reaches 63,776 in float32
+    (layers 2-4), at the edge of float16's 65,504, so in float16 it overflows to inf/nan and the
+    sampler breaks (stock path: a device assert; fast path: no end code). The talker's activations
+    peak at ~1,100. The codec and the speaker encoder stay as loaded (float32).
+    """
+    talker = tts.model.talker
+    cp = talker.code_predictor
+    talker.half()
+    cp.float()
+    # qwen-tts casts the speaker encoder's mel input to the model's dtype, which now reads float16
+    # (the first parameter is the talker's); the encoder stays float32, so its input is cast back.
+    enc = getattr(tts.model, "speaker_encoder", None)
+    if enc is not None and not getattr(enc, "_float32_input", False):
+        enc.register_forward_pre_hook(
+            lambda _mod, args: tuple(a.float() if torch.is_tensor(a) and a.is_floating_point() else a for a in args))
+        enc._float32_input = True
+    text_embedding = talker.model.text_embedding
+    if isinstance(text_embedding, _CpuTextEmbedding):  # not a registered submodule, so .half() missed it
+        text_embedding.table.half()
 
 
 class _CpuTextEmbedding(torch.nn.Module):
@@ -302,6 +334,7 @@ class FastQwenTTS:
         vocab = talker_cfg.vocab_size
 
         dev, dt = self.talker.device, self.talker.dtype
+        self._cp_dtype = self.cp.dtype  # float32 under use_float16_talker, else the talker's dtype
         hidden = self.talker.config.hidden_size
         self.cache_tokens = cache_tokens
         self.device = dev
@@ -386,8 +419,8 @@ class FastQwenTTS:
         """Complete the current frame's 15 codes, take the talker step, sample the next first code."""
         talker, cp = self.talker, self.cp
         first = talker.get_input_embeddings()(self._token)
-        out = cp(inputs_embeds=torch.cat((self._hidden, first), 1), past_key_values=self._cp_cache, use_cache=True,
-                 attention_mask=self._masks(self._cp_masks[0]), cache_position=self._cp_positions[0])
+        out = cp(inputs_embeds=torch.cat((self._hidden, first), 1).to(self._cp_dtype), past_key_values=self._cp_cache,
+                 use_cache=True, attention_mask=self._masks(self._cp_masks[0]), cache_position=self._cp_positions[0])
         code = self._sample_sub_code(out.logits[:, -1])
         codes, embeds = [code], [first, cp.get_input_embeddings()[0](code)]
         for g in range(1, self.groups - 1):
@@ -397,7 +430,11 @@ class FastQwenTTS:
             codes.append(code)
             embeds.append(cp.get_input_embeddings()[g](code))
         # one sum over the 16 code embeddings, as stock (sequential bfloat16 adds round differently)
-        x = torch.cat(embeds, 1).sum(1, keepdim=True) + self._text.index_select(1, self._step)
+        if self._cp_dtype == self._hidden.dtype:
+            x = torch.cat(embeds, 1).sum(1, keepdim=True) + self._text.index_select(1, self._step)
+        else:  # float16 talker, float32 code predictor: add in float32, feed the talker float16
+            x = torch.cat([e.float() for e in embeds], 1).sum(1, keepdim=True) + self._text.index_select(1, self._step).float()
+            x = x.to(self._hidden.dtype)
         h = talker.model(
             inputs_embeds=x, attention_mask=(self._positions <= self._pos).view(1, 1, 1, -1),
             past_key_values=self._talker_cache, use_cache=True,
@@ -446,7 +483,8 @@ class FastQwenTTS:
     def frames(self, text: str, language: str, voice: list, max_frames: int | None = None) -> Iterator[torch.Tensor]:
         """Codec frames (16 codes each, on the GPU) as they are generated. `language` is Qwen's name, e.g. "Spanish"."""
         inputs = self._prompt(text, language, voice)
-        embeds = inputs["inputs_embeds"]
+        # under use_float16_talker the prompt mixes float32 code-predictor embeddings in, so it comes out float32
+        embeds = inputs["inputs_embeds"].to(self._hidden.dtype)
         n = embeds.shape[1]
         limit = min(max_frames or max_frames_for_text(text), self.cache_tokens - n)
         if limit < 1:
