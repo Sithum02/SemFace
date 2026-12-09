@@ -53,7 +53,7 @@ Motion bundling is in `semface/code/bundle.py`.
 
 Verified on one laptop on 7 Dec 2026, with the guest run exactly as the 4060 kit runs it (`outputs/app_smoke/kit_guest_loopback/`). The two-laptop call itself has not been run yet.
 
-Scripts: `tools\call_host.ps1`, `tools\call_firewall.ps1`, and `tools\call_guest.ps1` (the guest, run from the 4060 kit folder; the kit's `call_4060.ps1` forwards to it). They do what is written below.
+Scripts: `tools\call_host.ps1`, `tools\call_firewall.ps1`, and `tools\call_guest.ps1` (the guest, run from its SemFace folder: a git clone plus the add-on pack, see `setup/app.md`; the old kit's `call_4060.ps1` forwards to it). They do what is written below. Both pass an avatar, which skips the lobby: add `-Lobby` to open it first (name, room, avatar). The host's client always uses its own signaling server (`ws://127.0.0.1:8765/ws`), not a saved lobby choice.
 The kit's `repo\` folder can be turned into a git checkout, so the guest gets code updates with `git pull` (steps in the kit's `README_CALL.md`).
 
 **0. Same network.** Put both laptops on the same Wi-Fi or phone hotspot.

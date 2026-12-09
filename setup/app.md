@@ -6,6 +6,8 @@ The app is `semface/app/`. It runs in its own venv at `D:\FYP\New folder\.venv`
 (Python 3.11). Run these yourself in **PowerShell**. The folder name has a space,
 so keep the quotes.
 
+> **A guest laptop with only a git clone** (for example the friend's RTX 4060): GAGAvatar, its weights, the prebuilt rasterizer and `weights/refiner/student_base.pt` are not in git. Unzip the add-on pack (`tools/make_4060_job.py --zip` → `outputs/semface_4060_pack.zip`) into the clone, then run `powershell -ExecutionPolicy Bypass -File tools\setup_venv.ps1` there. It makes `.venv` with the pinned packages, and `tools\call_guest.ps1 -Server <host IP>` then works. A newer `student_base.pt` later comes by copy into `weights\refiner\`.
+
 ## 1. Create the venv (once)
 
 ```powershell

@@ -2,6 +2,7 @@
 #   powershell -ExecutionPolicy Bypass -File tools\call_host.ps1                     # video only
 #   powershell -ExecutionPolicy Bypass -File tools\call_host.ps1 -Audio              # + plain audio, local relay (no translation)
 #   powershell -ExecutionPolicy Bypass -File tools\call_host.ps1 -Relay -Hear es     # + TRANSLATED audio via the GPU server
+#   ... -Lobby      open the lobby first (name, room, avatar), then the green room ('Join now')
 # -Relay opens an SSH tunnel (ssh fyp-gpu) on 0.0.0.0:8770, so the guest reaches the server relay through
 # this laptop and the key never leaves it. Start the relay on the server first (setup/server.md section 8, --delay 7).
 # Both laptops must be on the same Wi-Fi or phone hotspot. Run tools\call_firewall.ps1 -Ports once first (admin).
@@ -11,7 +12,7 @@
 # is used automatically: you appear as that photo's avatar and the guest draws you with it. -NoPersonal turns it off.
 param([switch]$Audio, [switch]$Relay, [string]$Hear = "original", [string]$Speaks = "en",
       [string]$Name = "Host", [string]$Prefix = "", [string]$Room = "fyp", [switch]$NoPreviewSelf,
-      [switch]$Teacher, [string]$Me = "me", [switch]$NoPersonal)
+      [switch]$Teacher, [string]$Me = "me", [switch]$NoPersonal, [switch]$Lobby)
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 Set-Location $repo
@@ -23,12 +24,13 @@ $ip = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
        Select-Object -First 1).IPAddress
 if (-not $ip) { throw "No Wi-Fi IPv4 address: connect to the hotspot first (or pass -Prefix 192.168.x.)" }
 if (-not $Prefix) { $Prefix = (($ip -split '\.')[0..2] -join '.') + '.' }
-# run in the guest's kit folder; repo\tools\call_guest.ps1 is the script `git pull` keeps current
-$guest = "powershell -ExecutionPolicy Bypass -File .\repo\tools\call_guest.ps1 -Server $ip"
+# run in the guest's SemFace folder (a git clone plus the add-on pack; the old kit used .\repo\tools\...)
+$guest = "powershell -ExecutionPolicy Bypass -File .\tools\call_guest.ps1 -Server $ip"
 if ($Audio -or $Relay) { $guest += " -Audio" }
+if ($Lobby) { $guest += " -Lobby" }
 Write-Host ""
 Write-Host "This laptop's Wi-Fi IP: $ip" -ForegroundColor Green
-Write-Host "On the 4060 laptop, in its kit folder, run:  $guest" -ForegroundColor Green
+Write-Host "On the 4060 laptop, in its SemFace folder, run:  $guest" -ForegroundColor Green
 if ($Relay) { Write-Host "  (add -Hear <lang> there for the language the guest wants to hear, e.g. -Hear en)" -ForegroundColor Green }
 Write-Host ""
 
@@ -46,7 +48,10 @@ if ($Relay) {
 }
 Start-Sleep -Seconds 3
 
-$a = @("-m", "semface.app.client", "--room", $Room, "--name", $Name, "--renderer", "gagavatar", "--stun", "--ice-ip", $Prefix)
+# this laptop's own signaling server, never a saved lobby choice
+$a = @("-m", "semface.app.client", "--room", $Room, "--name", $Name, "--renderer", "gagavatar", "--stun", "--ice-ip", $Prefix,
+       "--signaling", "ws://127.0.0.1:8765/ws")
+if ($Lobby) { $a += "--lobby" }
 if ($Audio -or $Relay) {
   $a += @("--relay", "ws://127.0.0.1:8770/v1/conf", "--voice-transport", "ws", "--speaks", $Speaks, "--hear", $Hear)
 } else { $a += "--no-audio" }

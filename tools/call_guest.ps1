@@ -9,6 +9,7 @@
 #   ... -Transport relay             skip the direct link (a network that drops UDP between the laptops)
 #   ... -DryRun                      print the command and stop
 #   ... -NoPersonal                  don't send that face's personal refiner even if present
+#   ... -Lobby                       open the lobby first (name, room, avatar: pick a pre-tracked one such as s42)
 # The face (-Avatar NAME) is looked up in this order:
 #   1. repo\weights\personal\NAME\avatar.pt (+ refiner.pt)   a plain git checkout: copy the folder there,
 #      or make your own with  .\.venv\Scripts\python.exe -m train.refiner.personalize --reference <photo> --name NAME
@@ -18,7 +19,7 @@ param([Parameter(Mandatory = $true)][string]$Server, [switch]$Audio, [string]$Av
       [string]$Name = "Guest", [string]$Room = "fyp", [switch]$Teacher,
       [string]$Hear = "original", [string]$Speaks = "en",
       [ValidateSet("auto", "direct", "relay")][string]$Transport = "auto",
-      [string]$Python = "", [switch]$DryRun, [switch]$NoPersonal)
+      [string]$Python = "", [switch]$DryRun, [switch]$NoPersonal, [switch]$Lobby)
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $kit = Split-Path $repo -Parent
@@ -29,9 +30,11 @@ if (-not $py) {
     if (Test-Path $cand) { $py = $cand; break }
   }
 }
-if (-not $py) { throw "No Python venv found in $kit\.venv or $repo\.venv: run the kit's setup_4060.ps1 and setup_call.ps1 first" }
-$torchHome = Join-Path $kit "torch_home"
-if (Test-Path $torchHome) { $env:TORCH_HOME = $torchHome }
+if (-not $py) { throw "No Python venv found in $kit\.venv or $repo\.venv: in a plain checkout run tools\setup_venv.ps1 (after unzipping the add-on pack); in the kit run setup_4060.ps1 and setup_call.ps1" }
+# DINOv2's hub code, so torch.hub needs no download: the kit's torch_home, or the add-on pack's in a checkout
+foreach ($torchHome in @((Join-Path $kit "torch_home"), (Join-Path $repo "third_party\torch_home"))) {
+  if (Test-Path $torchHome) { $env:TORCH_HOME = $torchHome; break }
+}
 $inRepo = Join-Path $repo "weights\personal\$Avatar"
 $inKit = Join-Path $kit "refs"
 if (($Avatar -match '[\\/]|\.pt$') -and (Test-Path $Avatar -PathType Leaf)) {
@@ -56,6 +59,7 @@ $prefix = (($Server -split '\.')[0..2] -join '.') + '.'
 $a = @("-m", "semface.app.client", "--room", $Room, "--name", $Name, "--renderer", "gagavatar",
        "--avatar", $avatarPt, "--signaling", "ws://${Server}:8765/ws", "--stun", "--ice-ip", $prefix,
        "--transport", $Transport)
+if ($Lobby) { $a += "--lobby" }
 if ($Audio) { $a += @("--relay", "ws://${Server}:8770/v1/conf", "--voice-transport", "ws", "--speaks", $Speaks, "--hear", $Hear) }
 else { $a += "--no-audio" }
 $student = Join-Path $repo "weights\refiner\student_base.pt"

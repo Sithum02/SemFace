@@ -1,12 +1,19 @@
-"""Build a job for the friend's RTX 4060 laptop: a personal-refiner study.
+"""Build the add-on pack for the friend's RTX 4060 laptop: a personal-refiner study,
+plus everything a plain SemFace checkout (git clone) lacks to run it and to join calls.
 
-    python tools/make_4060_job.py --zip            # -> outputs/kit_4060_job/ (+ .zip)
+    python tools/make_4060_job.py --zip            # -> outputs/semface_4060_pack.zip
 
-The friend unzips it INSIDE his existing 4060 kit folder (next to repo/ and
-.venv/) and runs one command. It reuses the kit's Python, GAGAvatar and DINOv2
-files, so the download is small. It runs unattended for ~3-4 h, can be stopped
-and restarted at any time (finished runs are kept), and ends with
-results_4060.zip to send back.
+The friend unzips it INTO his checkout folder. It adds only git-ignored paths:
+  third_party/GAGAvatar/          GAGAvatar's code and weights (742 MB)
+  third_party/rasterizer/         the prebuilt Gaussian rasterizer (sm_86/sm_89, Python 3.11)
+  third_party/torch_home/         DINOv2's hub code, so torch.hub downloads nothing
+  weights/refiner/student_base.pt the fast refiner for calls (git-ignored, so it comes by copy)
+  weights/mediapipe/              the face tracker model
+  weights/personal/s42/           a public pre-tracked face and its personal refiner (the guest's default)
+  outputs/job_4060/               the study: run_job.ps1, its own code snapshot, 5 public faces, ArcFace
+run_job.ps1 makes <checkout>/.venv on first use (tools/setup_venv.ps1, ~3.5 GB of downloads), so the
+same checkout then also runs tools/call_guest.ps1. The study runs unattended for ~3-4 h, can be stopped
+and restarted at any time (finished runs are kept), and ends with results_4060.zip to send back.
 
 The question (8-9 Dec): personal refiners are the largest quality gain we have
 (the friend's face 26.7 -> 32.9 dB, ArcFace 0.880 -> 0.947), so what is the
@@ -23,22 +30,37 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import sys
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+KIT = ROOT / "outputs" / "kit_4060"          # the vetted 7 Dec kit: GAGAvatar, rasterizer, DINOv2 code
 IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache")
 
 STUDENTS = {"student_v4_id.pt": ROOT / "weights/refiner/student_v4_id.pt",
             "student_v3_base5_183k.pt": ROOT / "weights/refiner/student_v3_base5_183k.pt"}
 FACES = {**{f"public_holdout_{i + 1}": p for i, p in
             enumerate(sorted((ROOT / "outputs/refiner/tracked_public_holdout").glob("*.pt")))},
-         "s42": ROOT / "outputs/kit_4060/refs/s42_tracked.pt"}
+         "s42": KIT / "refs/s42_tracked.pt"}
 POOL = ROOT / "outputs/refiner/server_seed/flame_codes_v2.npz"
 MAP = ROOT / "weights/arkit_to_flame/gagavatar_synth.npz"
 ARCFACE = Path(os.environ.get("INSIGHTFACE_HOME", Path.home() / ".insightface")) / "models/buffalo_l/w600k_r50.onnx"
+# the checkout's git-ignored files: path in the checkout -> source
+EXTRAS = {"third_party/GAGAvatar": KIT / "repo/third_party/GAGAvatar",
+          "third_party/torch_home": KIT / "torch_home",
+          "third_party/rasterizer/diff_gaussian_rasterization_32d": KIT / "site_extras/diff_gaussian_rasterization_32d",
+          "weights/refiner/student_base.pt": ROOT / "weights/refiner/student_base.pt",
+          "weights/mediapipe/face_landmarker.task": ROOT / "weights/mediapipe/face_landmarker.task",
+          "weights/personal/s42/avatar.pt": ROOT / "weights/personal/s42/avatar.pt",
+          "weights/personal/s42/refiner.pt": ROOT / "weights/personal/s42/refiner.pt"}
 PRIVATE = ("me", "me_long", "friend", "WIN_2026", "Sithum")
+# names that must never appear inside a shipped weight/data file (paths, the user's clip, names)
+PRIVATE_BYTES = re.compile(rb"(Sithum|WIN_2026|me_long|personal[/\\\\]me\b|friend|D:[/\\\\]FYP|imansha)", re.I)
+DATA = {".pt", ".pth", ".npz", ".npy", ".onnx", ".task", ".json", ".bin"}
+STORED = {".pt", ".onnx", ".npz", ".task", ".pyd", ".zip"}        # already compressed: store, don't deflate
 
 RUNNER = r'''"""Personal-refiner study (see README.txt). Resumable: finished runs are kept.
 
@@ -163,49 +185,72 @@ if __name__ == "__main__":
     raise SystemExit(main())
 '''
 
-RUN_PS1 = r'''# SemFace personal-refiner study on this RTX 4060. Run in PowerShell:
-#   powershell -ExecutionPolicy Bypass -File .\run_job.ps1           (the full study, ~3-4 h)
-#   powershell -ExecutionPolicy Bypass -File .\run_job.ps1 -Quick    (a 2-minute check first)
-# This folder must sit inside the 4060 kit folder (next to repo\ and .venv\), or pass -Kit <kit folder>.
-param([string]$Kit = "", [string]$Python = "", [switch]$Quick)
-$ErrorActionPreference = "Stop"
-Set-Location $PSScriptRoot
-if (-not $Kit) { $Kit = Split-Path $PSScriptRoot -Parent }
-$py = if ($Python) { $Python } else { "$Kit\.venv\Scripts\python.exe" }
-if (-not (Test-Path "$Kit\repo\third_party\GAGAvatar")) { throw "No kit at $Kit (expected repo\third_party\GAGAvatar): put this folder inside the kit folder, or pass -Kit" }
-if (-not (Test-Path $py)) { throw "No Python at ${py}. Run the kit's setup_4060.ps1 first, or pass -Python" }
-if (-not (Test-Path code\third_party)) {
-  cmd /c mklink /J "$PSScriptRoot\code\third_party" "$Kit\repo\third_party" | Out-Null      # reuse the kit's GAGAvatar
+RUN_PS1 = r'''# SemFace personal-refiner study on this laptop's GPU. In PowerShell, from the SemFace checkout folder:
+#   powershell -ExecutionPolicy Bypass -File .\outputs\job_4060\run_job.ps1 -Quick   (first: setup + a 5-minute check)
+#   powershell -ExecutionPolicy Bypass -File .\outputs\job_4060\run_job.ps1          (the full study, ~3-4 h)
+# It expects to sit in <checkout>\outputs\job_4060 next to the add-on pack's third_party\ (or pass -Repo).
+# The first run makes <checkout>\.venv (setup_venv.ps1: Python 3.11, ~3.5 GB of downloads).
+param([string]$Repo = "", [string]$Python = "", [switch]$Quick)
+$ErrorActionPreference = "Continue"       # native tools write warnings to stderr; exit codes are checked
+if (-not $Repo) { $Repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent }
+$Repo = (Resolve-Path $Repo).Path
+if (-not (Test-Path "$Repo\third_party\GAGAvatar\assets\GAGAvatar.pt")) {
+  throw "No GAGAvatar in $Repo\third_party: unzip semface_4060_pack.zip into the SemFace checkout folder, or pass -Repo <checkout>"
 }
-$env:TORCH_HOME = "$Kit\torch_home"                     # the kit's DINOv2 hub code, no download
+$py = if ($Python) { $Python } else { "$Repo\.venv\Scripts\python.exe" }
+$check = "import torch, cv2, onnx2torch, mediapipe, diff_gaussian_rasterization_32d; assert torch.cuda.is_available()"
+$ok = $false
+if (Test-Path $py) { & $py -c $check *> $null; $ok = ($LASTEXITCODE -eq 0) }
+if (-not $ok) {
+  if ($Python) { throw "The Python at $Python lacks a package: $check" }
+  Write-Host "== first-time setup of $Repo\.venv (10-30 min, needs internet) =="
+  & "$PSScriptRoot\setup_venv.ps1" -Repo $Repo
+}
+if (-not (Test-Path "$PSScriptRoot\code\third_party")) {
+  cmd /c mklink /J "$PSScriptRoot\code\third_party" "$Repo\third_party" | Out-Null      # the checkout's GAGAvatar
+}
+$env:TORCH_HOME = "$Repo\third_party\torch_home"         # DINOv2's hub code, no download
 $env:PYTHONWARNINGS = "ignore"
-Write-Host "== packages for the identity measure (small) =="
-& $py -m pip install --disable-pip-version-check -q __PINS__
-if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
-& $py -c "import torch, cv2, onnx2torch, mediapipe, diff_gaussian_rasterization_32d; print('GPU:', torch.cuda.get_device_name(0))"
-if ($LASTEXITCODE -ne 0) { throw "import check failed" }
+Set-Location $PSScriptRoot
+& $py -c "import torch; print('GPU:', torch.cuda.get_device_name(0))"
 Write-Host "== keep the laptop plugged in and awake; you can stop with Ctrl+C and run this again later =="
 if ($Quick) { & $py -u job_runner.py --quick } else { & $py -u job_runner.py }
 '''
 
 README = """SemFace job for the RTX 4060: which recipe makes the best personal avatars?
 
-1. Unzip this folder INSIDE the 4060 kit folder (the one with repo\\ and .venv\\ in it),
-   so you get  <kit>\\job_4060\\run_job.ps1
-2. Plug the laptop in, set it to never sleep while plugged in, and close games or other GPU programs.
-3. Open PowerShell in job_4060 and run a 2-minute check:
-       powershell -ExecutionPolicy Bypass -File .\\run_job.ps1 -Quick
+This folder came in semface_4060_pack.zip, unzipped into your SemFace checkout (git clone).
+Everything in the pack is git-ignored: git status stays clean.
+
+1. Plug the laptop in, set it to never sleep while plugged in, and close games or other GPU programs.
+   It needs Python 3.11 (winget install -e --id Python.Python.3.11) and internet for the first run.
+2. Open PowerShell in the checkout folder (the one with semface\\ and tools\\ in it) and run:
+       powershell -ExecutionPolicy Bypass -File .\\outputs\\job_4060\\run_job.ps1 -Quick
+   The first time it sets up .venv (10-30 min, ~3.5 GB), then a 5-minute check.
    It should end with "Done: 5/5 runs".
-4. Then the real job (~3-4 hours, unattended):
-       powershell -ExecutionPolicy Bypass -File .\\run_job.ps1
+3. Then the real job (~3-4 hours, unattended):
+       powershell -ExecutionPolicy Bypass -File .\\outputs\\job_4060\\run_job.ps1
    You can stop it with Ctrl+C and run the same command later: finished runs are kept.
-5. Send back  job_4060\\results_4060.zip  (a few tens of MB).
+4. Send back  outputs\\job_4060\\results_4060.zip  (a few tens of MB).
 
 It only fine-tunes small networks on 5 public faces; nothing is uploaded anywhere.
+The same .venv, weights\\refiner\\student_base.pt and weights\\personal\\s42 also make calls
+work from this checkout:  powershell -ExecutionPolicy Bypass -File .\\tools\\call_guest.ps1 -Server <host IP>
 """
 
 
-def build(out: Path) -> None:
+def _private_hits(path: Path) -> set:
+    """Private names inside a file (and inside a .pt's zip members)."""
+    data = path.read_bytes()
+    hits = {m.group(0) for m in PRIVATE_BYTES.finditer(data)}
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as z:
+            for n in z.namelist():
+                hits |= {m.group(0) for m in PRIVATE_BYTES.finditer(z.read(n))}
+    return hits
+
+
+def build_job(out: Path) -> None:
     for name in PRIVATE:
         for p in list(FACES.values()) + list(STUDENTS.values()):
             assert name not in p.parts and name not in p.stem, f"private file in the job: {p}"
@@ -233,23 +278,57 @@ def build(out: Path) -> None:
     (out / "insightface" / "models" / "buffalo_l").mkdir(parents=True)
     shutil.copy2(ARCFACE, out / "insightface" / "models" / "buffalo_l" / ARCFACE.name)
     (out / "job_runner.py").write_text(RUNNER, encoding="utf-8")
-    pins = "onnx==1.23.2 onnx2torch==1.5.15 opencv-contrib-python==5.1.0.95 mediapipe==0.10.35"
-    (out / "run_job.ps1").write_text(RUN_PS1.replace("__PINS__", pins), encoding="utf-8")
+    (out / "run_job.ps1").write_text(RUN_PS1, encoding="utf-8")
+    shutil.copy2(ROOT / "tools" / "setup_venv.ps1", out / "setup_venv.ps1")
     (out / "README.txt").write_text(README, encoding="utf-8")
+
+
+def pack_files(job: Path) -> dict:
+    """{path inside the checkout: source file} for everything the pack carries."""
+    files = {}
+    for dest, src in EXTRAS.items():
+        if not src.exists():
+            raise SystemExit(f"missing {src}: rebuild the 4060 kit (tools/make_4060_kit.py) or fix EXTRAS")
+        if src.is_file():
+            files[dest] = src
+        else:
+            for p in sorted(src.rglob("*")):
+                if p.is_file() and "__pycache__" not in p.parts:
+                    files[f"{dest}/{p.relative_to(src).as_posix()}"] = p
+    for p in sorted(job.rglob("*")):
+        if p.is_file():
+            files[f"outputs/job_4060/{p.relative_to(job).as_posix()}"] = p
+    return files
+
+
+def check_private(files: dict) -> None:
+    for dest, src in files.items():
+        parts = dest.lower().replace(".", "/").split("/")
+        assert not any(n.lower() in parts for n in PRIVATE), f"private name in the pack: {dest}"
+        # weights and data only: the code and docs are the repo's own git-tracked files, already in his clone
+        if src.suffix.lower() in DATA and not dest.startswith("third_party/") and src.stat().st_size < 64 * 2**20:
+            hits = _private_hits(src)
+            assert not hits, f"private text {hits} inside {dest}"
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--out", default=str(ROOT / "outputs" / "kit_4060_job" / "job_4060"))
-    ap.add_argument("--zip", action="store_true")
+    ap.add_argument("--stage", default=str(ROOT / "outputs" / "pack_4060" / "job_4060"),
+                    help="where the job folder is assembled")
+    ap.add_argument("--zip", action="store_true", help="also write outputs/semface_4060_pack.zip")
     a = ap.parse_args(argv)
-    out = Path(a.out)
-    build(out)
-    size = sum(p.stat().st_size for p in out.rglob("*") if p.is_file()) / 2**20
-    print(f"{out}  ({size:.0f} MB)")
+    job = Path(a.stage)
+    build_job(job)
+    files = pack_files(job)
+    check_private(files)
+    size = sum(p.stat().st_size for p in files.values()) / 2**20
+    print(f"{job}  ({len(files)} files in the pack, {size:.0f} MB)")
     if a.zip:
-        z = shutil.make_archive(str(out.parent.parent / "kit_4060_job"), "zip", out.parent, out.name)
-        print(f"{z}  ({Path(z).stat().st_size / 2**20:.0f} MB)")
+        out = ROOT / "outputs" / "semface_4060_pack.zip"
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+            for dest, src in files.items():
+                z.write(src, dest, zipfile.ZIP_STORED if src.suffix.lower() in STORED else zipfile.ZIP_DEFLATED)
+        print(f"{out}  ({out.stat().st_size / 2**20:.0f} MB)")
     return 0
 
 

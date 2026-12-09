@@ -374,7 +374,7 @@ python -m semface.app.client ... --avatar weights\personal\me\avatar.pt --my-ref
 - Privacy: `weights/` is git-ignored. Your face goes nowhere it did not go before (the peer already gets your reference).
 - `--w-id 0.1` adds the ArcFace identity loss while fine-tuning (as in the shared v4_id); off by default. `--student` picks the starting student (base or base5; the preset follows the checkpoint).
 
-**Recipe study on the friend's RTX 4060 (9 Dec, running).** `tools/make_4060_job.py --zip` builds `outputs/kit_4060_job.zip` (~240 MB). It is unzipped inside the friend's 4060 kit and reuses the kit's Python, GAGAvatar and DINOv2. It runs five recipes on five public faces (the four public hold-outs and s42), resumable, in about 3–4 h, and returns `results_4060.zip` with a summary table:
+**Recipe study on the friend's RTX 4060 (9 Dec).** `tools/make_4060_job.py --zip` builds `outputs/semface_4060_pack.zip` (~1 GB). The friend has only a plain git clone, so the pack is unzipped into the clone and adds only git-ignored paths: GAGAvatar and its weights, the prebuilt rasterizer, DINOv2's hub code, `weights/refiner/student_base.pt`, s42, and the job in `outputs/job_4060/`. Its first run makes the clone's `.venv` with `tools/setup_venv.ps1` (~3.5 GB of downloads), which also makes `tools/call_guest.ps1` work from that clone. It runs five recipes on five public faces (the four public hold-outs and s42), resumable, in about 3–4 h, and returns `results_4060.zip` with a summary table:
 
 | setting | start | steps | identity loss |
 |---|---|---|---|
