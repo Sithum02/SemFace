@@ -48,6 +48,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap.add_argument("--tracked-dir", default=str(TRACKED_DIR))
     ap.add_argument("--seed", type=int, default=123)
     ap.add_argument("--grid-rows", type=int, default=2, help="grid rows per reference")
+    ap.add_argument("--grid-refs", type=int, default=24,
+                    help="only the first N references go in the grid (0: all). Hundreds of references "
+                         "(e.g. the FFHQ val faces) made a grid that ran the server out of memory")
     ap.add_argument("--out", default="outputs/refiner/eval", help="output path stem (.json/.png added)")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--identity", action="store_true", help="also ArcFace similarity to the teacher (csim)")
@@ -101,7 +104,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 if ident is not None:
                     for tag, sim in identity_vs_teacher(ident, y, {"student": p, "splat": s}).items():
                         m.setdefault(f"{tag}_csim", []).append(sim)
-            if k < args.grid_rows:
+            if k < args.grid_rows and (args.grid_refs <= 0 or i < args.grid_refs):
                 grid["x"].append(x[0].cpu())
                 grid["y"].append(y[0].cpu())
                 grid["p"].append(p[0].cpu())

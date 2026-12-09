@@ -334,6 +334,22 @@ python -W ignore -u -m train.refiner.train --refs --preset base5 \
 - At the end it evaluates v5 and every earlier student on the FFHQ val faces (230 people nobody trained on), and v5 on the v4 sets.
 - **wide5, the quality tier** (`NAME=v5w PRESET=wide5 INIT=none LR=5e-4 WARMUP=1000`; `~/semface_data/launch_v5w.sh`, tmux `sfv5w`, server GPU1). It trains from scratch on the same data as soon as base5's chain ends (~11:00 on 9 Dec). It uses its own copy of the chain script, `v5w_chain.sh`, because the running `v5_chain.sh` must not be edited. The RTX 4060 runs it in 4.9 ms (see Candidates).
 
+**A snapshot is the default student already (9 Dec, 12:15).** The EMA export at step ~119.5k (`student_v5_119k.pt`) was evaluated against v4_id (then the default) and base5 (finished, step 200k), with map v2's codes and ArcFace likeness vs the teacher. Sets as in v4; FFHQ val is 257 people nobody trained on.
+
+| | v4_id | base5 (200k) | v5 (~119.5k) |
+|---|---|---|---|
+| 19 held-out people (HDTF val + public) | 29.11 dB, 0.913 | 30.82 dB, 0.910 | **30.82 dB, 0.926** |
+| 4 unseen public faces | 26.52 dB, 0.878 | 27.60 dB, 0.881 | **28.74 dB, 0.917** |
+| s7 + s42 (in every training set) | 29.11 dB, 0.884 | **31.36 dB**, 0.870 | 28.46 dB, **0.900** |
+| 257 FFHQ val faces | 24.62 dB, 0.826 | 25.51 dB, 0.830 | **27.93 dB, 0.892** |
+
+- v5 beats v4_id on every one of the 257 FFHQ faces, in PSNR and likeness. On the laptop's own check (default refs) it also gains on the user's face.
+- It is the base5 size (3.1 M params), so the 2050 runs it in the same 15.4 ms.
+- **Decision:** `student_v5_119k.pt` is now `weights/refiner/student_base.pt`. v4_id stays as `student_v4_id.pt`, and base5 as `student_v3_base5.pt`.
+- The final v5 (step 200k) gets the same evaluation and replaces the snapshot if it wins.
+- Personal refiners made earlier were fine-tuned from older students: remake them from v5.
+- **The FFHQ val grid ran the server out of RAM** (~390 faces × 2 rows of 32-channel inputs). `evaluate.py --grid-refs` (default 24) now caps the grid; the scores never needed it.
+
 ## Personal refiner (8 Dec 2026): one student per face
 
 **Idea.** The shared student must draw every face, and unseen faces stay ~3–5 dB behind the teacher. Fine-tuned on one face, it nearly matches the teacher on that face. Each person enrols once on their own GPU, and the call sends their personal refiner to the peer once, with the reference set.
