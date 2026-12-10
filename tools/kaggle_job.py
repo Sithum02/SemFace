@@ -91,8 +91,14 @@ def wait(args) -> None:
         s = m.group(1) if m else "UNKNOWN"
         if s in ("COMPLETE", "ERROR", "CANCEL_ACKNOWLEDGED"):
             Path(args.out).mkdir(parents=True, exist_ok=True)
-            subprocess.run([str(KAGGLE), "kernels", "output", ref, "-p", args.out, "-o"], capture_output=True, text=True,
-                           env=kaggle_env(args.account))
+            # The output listing is paged (20 files a page by default): without --page-size the fetch stops after the
+            # first pages, which our copied FLEURS inputs fill. --pattern fetches only the results.
+            cmd = [str(KAGGLE), "kernels", "output", ref, "-p", args.out, "-o", "--page-size", "200"]
+            if args.pattern:
+                cmd += ["--file-pattern", args.pattern]
+            r = subprocess.run(cmd, capture_output=True, text=True, env=kaggle_env(args.account))
+            if r.returncode:
+                print("fetch failed:", (r.stdout + r.stderr).strip()[-400:], flush=True)
             print(f"{time.strftime('%H:%M')} {args.slug}: {s}, output in {args.out}", flush=True)
             return
         time.sleep(120)
@@ -114,6 +120,7 @@ def main() -> None:
     ap.add_argument("--datasets", nargs="*", default=[],
                     help="the account's own private datasets to attach (slugs), mounted at /kaggle/input/<slug>")
     ap.add_argument("--out", default="")
+    ap.add_argument("--pattern", default="", help="wait: fetch only output files matching this regex, e.g. '(s2st/|\\.log$)'")
     argv = sys.argv[1:]
     rest = argv[argv.index("--") + 1:] if "--" in argv else []   # the module's own arguments
     args = ap.parse_args(argv[:argv.index("--")] if "--" in argv else argv)

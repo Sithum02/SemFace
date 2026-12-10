@@ -206,6 +206,26 @@ def generate(args) -> None:
     _ = np
 
 
+def wav16(path) -> "np.ndarray":
+    """Mono float32 at 16 kHz (Whisper's rate) from a wav file, with whatever resampler is installed."""
+    import numpy as np
+    import soundfile as sf
+    w, sr = sf.read(str(path), dtype="float32", always_2d=True)
+    w = w.mean(1)
+    if sr == 16000:
+        return w
+    try:
+        from math import gcd
+
+        from scipy.signal import resample_poly
+        g = gcd(sr, 16000)
+        return resample_poly(w, 16000 // g, sr // g).astype(np.float32)
+    except ImportError:
+        import torch
+        import torchaudio
+        return torchaudio.functional.resample(torch.from_numpy(w), sr, 16000).numpy()
+
+
 def asr(args) -> None:
     """Whisper large-v3 transcripts of the translated speech (as tts_bench asr)."""
     from faster_whisper import WhisperModel
@@ -219,7 +239,9 @@ def asr(args) -> None:
         items = json.loads((d / "items.json").read_text(encoding="utf-8"))
         res = []
         for it in items:
-            segs, _ = w.transcribe(str(d / f"{it['k']:03d}.wav"), language=t, beam_size=5, vad_filter=False)
+            # an array, not a path: faster-whisper's own decoder needs a PyAV version Kaggle lacks
+            # ("open() got an unexpected keyword argument 'metadata_errors'", 10 Dec)
+            segs, _ = w.transcribe(wav16(d / f"{it['k']:03d}.wav"), language=t, beam_size=5, vad_filter=False)
             res.append(" ".join(s.text.strip() for s in segs).strip())
         (d / "asr_out.json").write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")
         print(f"{d.parent.name}/{d.name}: transcribed", flush=True)

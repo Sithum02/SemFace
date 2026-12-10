@@ -24,6 +24,7 @@ face-aligned crops, against the ground-truth frame:
     python tools/paper_rd.py semface --tag v5                       # shared student (weights/refiner/student_base.pt)
     python tools/paper_rd.py semface --tag teacher --refiner teacher
     python tools/paper_rd.py semface --tag v5_b6 --blend-bits 6     # a lower-rate SemFace point
+    python tools/paper_rd.py rate --tables outputs/rtables/motion_hdtf.npz   # recount the rate with public-data tables
     python tools/paper_rd.py score [--every 5] [--workers 6]        # all codec points and SemFace tags
     python tools/paper_rd.py table                                  # summary table (markdown)
 
@@ -76,7 +77,9 @@ def semface(args) -> None:
     from semface.code.bundle import SACK_WIRE_BYTES, datachannel_wire_bytes, encode_bundle_r
     from semface.code.rate import rate_report
     from semface.code.sequence import CodeArrays, load_npz
+    from semface.code import static_coder as sc
     from tools.demo_video import enrol, render_all
+    tables = sc.load_tables(args.tables)
     out = Path(args.out) / "semface" / args.tag
     out.mkdir(parents=True, exist_ok=True)
     rargs = SimpleNamespace(renderer="gagavatar", fp32=False, map=args.map, ref_format="jpeg", ref_quality=None,
@@ -96,7 +99,7 @@ def semface(args) -> None:
         rep = rate_report(sent, blend_bits=args.blend_bits)
         packets = [encode(code, i, blend_bits=args.blend_bits) for i, code in enumerate(sent.codes())]
         received = [decode(p)[1] for p in packets]
-        msgs = [encode_bundle_r(packets[i:i + args.bundle]) for i in range(0, len(packets), args.bundle)]
+        msgs = [encode_bundle_r(packets[i:i + args.bundle], tables) for i in range(0, len(packets), args.bundle)]
         dur = n / a.fps
         gt = gt_frames(c)
         ref = np.ascontiguousarray(gt[best])
@@ -106,7 +109,7 @@ def semface(args) -> None:
             "kbps_arith": round(rep["arithmetic_kbps"], 4),
             "kbps_payload": round(8 * sum(map(len, msgs)) / dur / 1000, 4),
             "kbps_wire": round(8 * sum(datachannel_wire_bytes(len(m)) + SACK_WIRE_BYTES for m in msgs) / dur / 1000, 4),
-            "reference_bytes": r["reference_bytes"], "neutral_bytes": len(calib.to_bytes()),
+            "reference_bytes": r["reference_bytes"], "neutral_bytes": len(calib.to_bytes()), "tables_tag": tables.tag,
         }
         rate["kbps_total"] = round(rate["kbps_payload"] + 8 * (rate["reference_bytes"] + rate["neutral_bytes"]) / dur / 1000, 4)
         np.savez_compressed(out / f"{seq}_track.npz", pose=r["pose"], blend=r["blend"], face=r["face"], kps=r["kps"])
@@ -304,9 +307,43 @@ def table(args) -> None:
     print(txt)
 
 
+def rate(args) -> None:
+    """Recount the motion rate of every rendered SemFace clip with other 'R' tables (--tables), in place.
+
+    'R' coding is lossless, so the decoded codes and the renders do not depend on the tables: only the
+    byte counts change. The first recount keeps the original counts under rate['first_tables']."""
+    from semface.code import encode
+    from semface.code import static_coder as sc
+    from semface.code.bundle import SACK_WIRE_BYTES, datachannel_wire_bytes, encode_bundle_r
+    from semface.code.sequence import CodeArrays, load_npz
+    from tools.demo_video import enrol
+    tables = sc.load_tables(args.tables)
+    files = sorted((Path(args.out) / "semface").glob("*/*.json"))
+    for js in files:
+        meta = json.loads(js.read_text())
+        r = meta["rate"]
+        n, bb, nb = r["frames"], r["blend_bits"], r["bundle"]
+        a = load_npz(SRC / meta["seq"] / "codes.npz")
+        a = CodeArrays(a.t_ms[:n], a.pose[:n], a.blend[:n], a.flags[:n], a.fps)
+        _, calib = enrol(a)
+        sent = CodeArrays(a.t_ms, a.pose, np.where(a.face[:, None], calib.apply(a.blend), a.blend), a.flags, a.fps)
+        packets = [encode(code, i, blend_bits=bb) for i, code in enumerate(sent.codes())]
+        msgs = [encode_bundle_r(packets[i:i + nb], tables) for i in range(0, len(packets), nb)]
+        dur = n / r["fps"]
+        r.setdefault("first_tables", {k: r.get(k) for k in ("tables_tag", "kbps_payload", "kbps_wire", "kbps_total")})
+        r["kbps_payload"] = round(8 * sum(map(len, msgs)) / dur / 1000, 4)
+        r["kbps_wire"] = round(8 * sum(datachannel_wire_bytes(len(m)) + SACK_WIRE_BYTES for m in msgs) / dur / 1000, 4)
+        r["kbps_total"] = round(r["kbps_payload"] + 8 * (r["reference_bytes"] + r["neutral_bytes"]) / dur / 1000, 4)
+        r["tables_tag"] = tables.tag
+        js.write_text(json.dumps(meta, indent=1))
+        print(f"{js.parent.name}/{meta['seq']}: {r['first_tables']['kbps_payload']} -> {r['kbps_payload']} kbps "
+              f"(tables {tables.tag})", flush=True)
+    print(f"recounted {len(files)} clips with tables tag {tables.tag}")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("step", choices=("semface", "score", "table"))
+    ap.add_argument("step", choices=("semface", "score", "table", "rate"))
     ap.add_argument("--out", default=str(OUT))
     ap.add_argument("--tag", default="v5")
     ap.add_argument("--refiner", default=str(ROOT / "weights" / "refiner" / "student_base.pt"),
@@ -314,11 +351,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--map", default=None, help="ARKit->FLAME map (default: the app's)")
     ap.add_argument("--blend-bits", type=int, default=8)
     ap.add_argument("--bundle", type=int, default=3)
+    ap.add_argument("--tables", default=None,
+                    help="'R' tables for the rate (default: the app's semface/code/tables/motion_r1.npz); the paper "
+                         "uses outputs/rtables/motion_hdtf.npz, fitted on the 342 public HDTF train clips")
     ap.add_argument("--every", type=int, default=5, help="score every k-th frame")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--limit", type=int, default=0, help="only the first N clips (smoke test)")
     args = ap.parse_args(argv)
-    {"semface": semface, "score": score, "table": table}[args.step](args)
+    {"semface": semface, "score": score, "table": table, "rate": rate}[args.step](args)
     return 0
 
 

@@ -109,6 +109,7 @@ def main() -> int:
     ap.add_argument("--out", default=str(sc.DEFAULT_TABLES))
     ap.add_argument("--no-write", action="store_true")
     ap.add_argument("--eval-only", action="store_true", help="use the shipped tables, fit nothing")
+    ap.add_argument("--tables", default=None, help="--eval-only: evaluate these tables instead of the shipped ones")
     ap.add_argument("--json", default=None, help="also write the report here")
     args = ap.parse_args()
 
@@ -126,7 +127,7 @@ def main() -> int:
     n_train = sum(map(len, train))
 
     if args.eval_only:
-        tables = sc.load_tables()
+        tables = sc.load_tables(args.tables)
     else:
         info = (f"fitted by tools/fit_motion_tables.py on {n_train} calibrated webcam codes "
                 f"(first {round(100 * args.split)} % of {len(train)} clips); beta {args.beta}, "
