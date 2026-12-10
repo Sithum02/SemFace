@@ -36,6 +36,15 @@ for d in {datasets!r}:   # each attached dataset at /tmp/data/<slug>, wherever K
         os.symlink(hits[0], "/tmp/data/" + d)
     print("dataset", d, "->", hits[:1], flush=True)
 sys.path.insert(0, "/kaggle/working")
+if {ld_nvidia!r}:   # CTranslate2 (faster-whisper) dlopens libcublas.so.12 / cuDNN by name: put pip's CUDA libs on the path
+    import site
+    libs = sorted({{os.path.dirname(p) for sp in site.getsitepackages() for p in glob.glob(sp + "/nvidia/*/lib/lib*.so*")}})
+    env = dict(os.environ, LD_LIBRARY_PATH=":".join([*libs, os.environ.get("LD_LIBRARY_PATH", "")]))
+    print("LD_LIBRARY_PATH +", libs, flush=True)
+    for argv in {runs!r}:   # each run in its own process, which reads LD_LIBRARY_PATH at start
+        print("=== run:", " ".join(argv), flush=True)
+        subprocess.run([sys.executable, "/kaggle/working/{name}.py", *argv], env=env, cwd="/kaggle/working")
+    sys.exit(0)
 import {name}
 for argv in {runs!r}:   # one main() per argument set ("::" separates them on the command line)
     sys.argv = ["{name}", *argv]
@@ -61,7 +70,7 @@ def push(args) -> None:
             cur.append(a)
     runs.append(cur)
     code = TEMPLATE.format(pip=args.pip, flores=args.flores, name=name, code=base64.b64encode(src).decode(), runs=runs,
-                           files=files, datasets=args.datasets)
+                           files=files, datasets=args.datasets, ld_nvidia=args.ld_nvidia)
     d = ROOT / "outputs" / "kaggle_jobs" / args.slug
     d.mkdir(parents=True, exist_ok=True)
     (d / "job.py").write_text(code, encoding="utf-8")
@@ -97,6 +106,10 @@ def main() -> None:
     ap.add_argument("--module", help="repo-relative .py with a main()")
     ap.add_argument("--pip", nargs="*", default=[])
     ap.add_argument("--flores", action="store_true", help="download FLORES-200 into /kaggle/working first")
+    ap.add_argument("--ld-nvidia", action="store_true",
+                    help="run each argument set as `python module.py ...` with pip's nvidia/*/lib on LD_LIBRARY_PATH "
+                         "(faster-whisper on Kaggle: 'libcublas.so.12 is not found'); add nvidia-cublas-cu12 "
+                         "nvidia-cudnn-cu12==9.* to --pip")
     ap.add_argument("--files", nargs="*", default=[], help="repo-relative files the module imports (kept at their paths)")
     ap.add_argument("--datasets", nargs="*", default=[],
                     help="the account's own private datasets to attach (slugs), mounted at /kaggle/input/<slug>")
