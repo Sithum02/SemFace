@@ -9,6 +9,9 @@ translated 'V' packets, and sent to the stream's listeners as an 'M' packet.
   Lam2ExpressionMouthDriver  LAM_Audio2Expression (Alibaba 3DAIGC, Apache-2.0): wav2vec2 audio
                              encoder -> 52 ARKit blendshapes at 30 fps, streaming. Mapped by name to
                              the 22 channels and resampled to 25 fps.
+  NetMouthDriver             our own model (mouth_net.py): frozen wav2vec2 + a small head trained on HDTF
+                             to predict the 22 channels at 25 fps relative to the neutral face, as webcam
+                             codes are.
 """
 from __future__ import annotations
 
@@ -215,9 +218,28 @@ class LamAudio2Expression:
             "model.backbone.wav2vec2_config_path": str(self.repo / "configs" / "wav2vec2_config.json"),
         }
         cfg = default_setup(default_config_parser(str(config), options))
-        with torch.cuda.device(self.device):
-            self.infer = INFER.build(dict(type=cfg.infer.type, cfg=cfg))
-            self.infer.model.eval()
+        # LAM loads its checkpoint with a bare torch.load, which torch >= 2.6 refuses for a pickled file
+        # (weights_only). The file is the one named above; full loading is allowed only while LAM is built.
+        plain_load = torch.load
+
+        def _load(*args, **kwargs):
+            kwargs.setdefault("weights_only", False)
+            return plain_load(*args, **kwargs)
+
+        torch.load = _load
+        try:
+            with torch.cuda.device(self.device):
+                self.infer = INFER.build(dict(type=cfg.infer.type, cfg=cfg))
+                self.infer.model.eval()
+        finally:
+            torch.load = plain_load
+        # LAM's wav2vec2 encoder sets config.output_attentions on every call, which transformers >= 4.5x refuses
+        # under SDPA attention ("not supported ... set it to 'eager'"); LAM's own error handler then hides it and
+        # every chunk failed (10 Dec, server). Eager attention, as LAM was written for, avoids it.
+        from transformers import PreTrainedModel
+        for module in self.infer.model.modules():
+            if isinstance(module, PreTrainedModel):
+                module.config._attn_implementation = "eager"
         log.info("LAM_Audio2Expression loaded on %s from %s", self.device, self.weight)
 
     def __call__(self, audio: np.ndarray, sample_rate: int, context):
@@ -291,29 +313,135 @@ class Lam2ExpressionMouthDriver:
         return [(_center_ms(t0 + k * 40.0), art[k]) for k in range(art.shape[0])]
 
 
+class NetMouthDriver:
+    """Mouth driver on SemFace's own audio -> mouth model (semface/server/mouth_net.py, shared runner).
+
+    The clause's 24 kHz audio is predicted 0.4 s at a time from a fixed 2.2 s window (1.6 s before the chunk,
+    the chunk, 0.2 s after it; silence outside the clause), resampled to 16 kHz. A chunk's 10 frames are
+    emitted once 0.2 s of audio after it has arrived, or at flush. Outputs are relative to the neutral face,
+    as webcam codes are. A failing model falls back to the loudness driver for that chunk.
+    """
+
+    fps = MOUTH_FPS
+
+    def __init__(self, runner):
+        from . import mouth_net as mn
+
+        self.runner = runner
+        self._mn = mn
+        ratio = SAMPLE_RATE / mn.SR
+        self.chunk = int(round(mn.CHUNK * ratio))   # 9600
+        self.left = int(round(mn.LEFT * ratio))     # 38400
+        self.right = int(round(mn.RIGHT * ratio))   # 4800
+        self._fallback = NullMouthDriver()
+        self.reset()
+
+    def reset(self) -> None:
+        self._buf = np.zeros(0, np.float32)  # clause audio from clause sample self._off on
+        self._off = 0
+        self._seen = 0                       # clause samples received
+        self._done = 0                       # clause samples whose frames went out
+        self._t0: float | None = None        # t_ms of clause sample 0
+        self._fallback.reset()
+
+    def __call__(self, audio: np.ndarray, t_ms: int) -> list[MouthFrame]:
+        audio = np.asarray(audio, np.float32).reshape(-1)
+        if self._t0 is None:
+            self._t0 = float(t_ms)
+        self._buf = np.concatenate([self._buf, audio])
+        self._seen += audio.size
+        out: list[MouthFrame] = []
+        while self._seen - self._done >= self.chunk + self.right:
+            out += self._run()
+        return out
+
+    def flush(self) -> list[MouthFrame]:
+        out: list[MouthFrame] = []
+        while self._seen > self._done:
+            out += self._run()
+        self.reset()
+        return out
+
+    def _window(self, start: int) -> np.ndarray:
+        """Clause samples [start - left, start + chunk + right) at 24 kHz, zeros outside what exists."""
+        w = np.zeros(self.left + self.chunk + self.right, np.float32)
+        a, b = start - self.left, start + self.chunk + self.right
+        lo, hi = max(a, self._off), min(b, self._seen)
+        if hi > lo:
+            w[lo - a:hi - a] = self._buf[lo - self._off:hi - self._off]
+        return w
+
+    def _run(self) -> list[MouthFrame]:
+        from scipy.signal import resample_poly
+
+        start = self._done
+        n_out = min(self._mn.CHUNK_FRAMES, -(-(self._seen - start) // SAMPLES_PER_FRAME))
+        w24 = self._window(start)
+        t0 = self._t0 + start * 1000.0 / SAMPLE_RATE
+        try:
+            w16 = resample_poly(w24, self._mn.SR, SAMPLE_RATE).astype(np.float32)
+            art = np.asarray(self.runner(w16[None])[0], np.float32)[:n_out]
+        except Exception as exc:
+            log.warning("mouth net failed on a chunk (%s); using loudness", exc)
+            core = w24[self.left:self.left + self.chunk]
+            art = np.stack([self._fallback._frame(t0 + k * 40.0, core[k * SAMPLES_PER_FRAME:(k + 1) * SAMPLES_PER_FRAME])[1]
+                            for k in range(n_out)])
+        self._done = start + self.chunk
+        keep = max(0, self._done - self.left - self._off)  # drop audio no later window needs
+        if keep:
+            self._buf, self._off = self._buf[keep:], self._off + keep
+        return [(_center_ms(t0 + k * 40.0), art[k]) for k in range(art.shape[0])]
+
+
 class MouthFactory:
-    """Makes one driver per translated stream: "null" (loudness), "lam" (LAM_Audio2Expression, one
-    shared model, loaded on first use), or "none" (no 'M' packets)."""
+    """Makes one driver per translated stream: "null" (loudness), "lam" (LAM_Audio2Expression), "a2m" (our own
+    audio -> mouth model, semface/server/mouth_net.py; one shared model each, loaded on first use), or "none"
+    (no 'M' packets). A model that fails to load falls back to loudness."""
+
+    KINDS = ("null", "lam", "a2m", "none")
 
     def __init__(self, kind: str = "null", lam_dir: str | Path = "third_party/LAM_Audio2Expression",
                  lam_weight: str | Path | None = None, device: str = "cuda:0", chunk_s: float = 0.4,
-                 work_dir: str | Path = "outputs/lam_a2e"):
-        if kind not in ("null", "lam", "none"):
-            raise ValueError(f"unknown mouth driver '{kind}' (null, lam, none)")
+                 work_dir: str | Path = "outputs/lam_a2e", a2m_path: str | Path | None = None):
+        if kind not in self.KINDS:
+            raise ValueError(f"unknown mouth driver '{kind}' ({', '.join(self.KINDS)})")
         self.kind = kind
         self._lam_args = dict(repo_dir=lam_dir, weight=lam_weight, device=device, work_dir=work_dir)
+        self._a2m_args = dict(path=a2m_path, device=device)
         self._chunk_s = chunk_s
         self._lam: LamAudio2Expression | None = None
-        self._lam_failed = False
+        self._net = None
+        self._lam_failed = False  # (kept name) the chosen model failed to load
+
+    @property
+    def failed(self) -> bool:
+        return self._lam_failed
+
+    @property
+    def needs_gpu(self) -> bool:
+        return self.kind in ("lam", "a2m")
 
     def load(self) -> None:
         """Load the shared model now (else on the first stream)."""
-        if self.kind == "lam" and self._lam is None and not self._lam_failed:
+        if self._lam_failed:
+            return
+        if self.kind == "lam" and self._lam is None:
             try:
                 self._lam = LamAudio2Expression(**self._lam_args)
             except Exception as exc:
                 self._lam_failed = True
                 log.error("LAM_Audio2Expression unavailable (%s); mouth falls back to loudness", exc)
+        elif self.kind == "a2m" and self._net is None:
+            try:
+                from .mouth_net import MouthNetRunner
+
+                if not self._a2m_args["path"]:
+                    raise FileNotFoundError("no model file given (--mouth-net)")
+                self._net = MouthNetRunner(**self._a2m_args)
+                log.info("audio->mouth model loaded on %s from %s", self._a2m_args["device"], self._a2m_args["path"])
+            except Exception as exc:
+                self._lam_failed = True
+                log.error("audio->mouth model unavailable (%s); mouth falls back to loudness", exc)
 
     def __call__(self) -> MouthDriver | None:
         if self.kind == "none":
@@ -322,4 +450,8 @@ class MouthFactory:
             self.load()
             if self._lam is not None:
                 return Lam2ExpressionMouthDriver(self._lam, self._chunk_s)
+        if self.kind == "a2m":
+            self.load()
+            if self._net is not None:
+                return NetMouthDriver(self._net)
         return NullMouthDriver()

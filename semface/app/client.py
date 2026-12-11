@@ -44,7 +44,9 @@ from typing import Callable, Optional
 import numpy as np
 from aiortc import RTCIceServer
 
-from semface.code.bundle import Bundler, datachannel_wire_bytes, to_legacy
+from semface.code.bundle import Bundler, datachannel_wire_bytes, recode_r, to_legacy
+from semface.code.static_coder import LEGACY_TABLES
+from semface.code.static_coder import known_tables as known_motion_tables
 from semface.code.static_coder import load_tables as load_motion_tables
 
 from . import callview as cv
@@ -236,9 +238,11 @@ class RemoteState:
     clock: ClockSync = field(default_factory=ClockSync)
     # Capture (their clock) to drawn (ours), ms, for the newest renders.
     latency_ms: "deque[int]" = field(default_factory=lambda: deque(maxlen=LATENCY_KEEP))
-    # Their hello said they decode 'R' bundles with our tables. Until then
-    # (and for older clients) they get 'Q'.
+    # Their hello said they decode 'R' bundles with tables we also hold:
+    # motion_tag is the tag we code for them (our default when they have it).
+    # Until then (and for clients without 'R') they get 'Q'.
     motion_r: bool = False
+    motion_tag: Optional[int] = None
     # What they told us about themselves ('state' ctrl messages).
     muted: bool = False
     cam_off: bool = False
@@ -287,10 +291,17 @@ class ConferenceApp:
         self.bundler = Bundler(args.bundle, delta=not args.no_bundle_delta,
                                max_span_ms=args.bundle_max_ms, fmt=fmt)
         try:
-            self._motion_tag = load_motion_tables().tag     # 'R' tables we can decode
+            self._motion_tag = load_motion_tables().tag     # the 'R' tables we code with
+            self._motion_known = known_motion_tables()      # tag -> every 'R' table set we decode
+            # The one tag a pre-10-Dec client compares with its own (its only tables, motion_r1): announcing
+            # it lets that client send us 'R' too. Newer clients read motion_tables_known instead.
+            legacy = load_motion_tables(str(LEGACY_TABLES)).tag if LEGACY_TABLES.is_file() else None
+            self._motion_hello_tag = legacy if legacy in self._motion_known else self._motion_tag
         except Exception as exc:                            # missing or broken table file
             log.warning("no 'R' motion tables (%s); sending 'Q'", exc)
             self._motion_tag = None
+            self._motion_known = {}
+            self._motion_hello_tag = None
             self.bundler.fmt = "Q"
         # Headless runs (headless.py) watch frames through these; the GUI does not.
         self.frame_hook: Optional[Callable] = None   # (who, frame_bgr, code, latency_ms, render_ms)
@@ -455,13 +466,16 @@ class ConferenceApp:
         self.speaker: Optional[SpeakerMixer] = None
         self.mic: Optional[MicReader] = None
         if not args.no_audio:
-            print(f"  audio: Opus {args.opus_kbps:g} kbps via {args.relay}")
+            enrol = (f" ({args.opus_enrol_kbps:g} kbps until the relay has learnt your voice)"
+                     if args.opus_enrol_kbps > args.opus_kbps else "")
+            print(f"  audio: Opus {args.opus_kbps:g} kbps{enrol} via {args.relay}")
             print(f"  language: you speak {lang_name(args.speaks)}, you hear "
                   f"{lang_name(args.hear) if args.hear else 'original voices'}")
             self.relay = AudioRelay(
                 args.relay, args.room, args.name, speaks=args.speaks,
                 hear=args.hear or None, token=args.translate_token,
-                bitrate_kbps=args.opus_kbps, transport=args.voice_transport,
+                bitrate_kbps=args.opus_kbps, enrol_kbps=args.opus_enrol_kbps or None,
+                transport=args.voice_transport,
                 ice_servers=self.ice_servers, on_voice=self._on_voice,
                 on_mouth=self._on_mouth, on_tx=self._tx_audio.add,
                 on_rx=self._on_voice_rx, on_caption=self._on_caption,
@@ -665,14 +679,34 @@ class ConferenceApp:
         if self.loop is None:
             return
         legacy = None
+        recoded: dict[int, bytes] = {}
         for pid, peer in list(self.peers.items()):
             message = payload
             r = self.remotes.get(pid)
-            if payload[:1] == b"R" and (r is None or not r.motion_r):
-                if legacy is None:                    # older peer: re-code as 'Q', once
-                    legacy = to_legacy(payload)
-                message = legacy
+            if payload[:1] == b"R":
+                if r is None or not r.motion_r:
+                    if legacy is None:                # peer without 'R': re-code as 'Q', once
+                        legacy = to_legacy(payload)
+                    message = legacy
+                elif r.motion_tag != payload[1]:      # peer with other tables: re-code, once per tag
+                    if r.motion_tag not in recoded:
+                        recoded[r.motion_tag] = recode_r(payload, self._motion_known[r.motion_tag])
+                    message = recoded[r.motion_tag]
             self.loop.call_soon_threadsafe(_swallow, peer.send_motion, message)
+
+    def _pick_motion_tag(self, hello: dict) -> Optional[int]:
+        """The 'R' tables to code this peer's motion with, or None for 'Q'. Clients since 10 Dec list every tag
+        they decode in motion_tables_known (preferred first); older ones name their only tag in motion_tables."""
+        if self._motion_tag is None or "R" not in (hello.get("motion_formats") or []):
+            return None
+        theirs = hello.get("motion_tables_known")
+        if isinstance(theirs, list):
+            for tag in (self._motion_tag, *theirs):   # ours if they hold it, else their first that we hold
+                if tag in theirs and tag in self._motion_known:
+                    return tag
+            return None
+        tag = hello.get("motion_tables")
+        return tag if tag in self._motion_known else None
 
     def _on_mic_chunk(self, pcm: np.ndarray):
         # The callback fires once the whole block has been captured, so "now"
@@ -1108,9 +1142,8 @@ class ConferenceApp:
                 rec = self.recorder
                 if rec is not None:
                     rec.participant(pid, r.name)
-                formats = msg.get("motion_formats") or []
-                r.motion_r = ("R" in formats and self._motion_tag is not None
-                              and msg.get("motion_tables") == self._motion_tag)
+                r.motion_tag = self._pick_motion_tag(msg)
+                r.motion_r = r.motion_tag is not None
                 log.info("[%s] hello (%s, renderer %s, bundle %s)", r.name, msg.get("client", "?"),
                          msg.get("renderer", "?"), msg.get("bundle", 1))
             elif kind == "state":
@@ -1183,7 +1216,10 @@ class ConferenceApp:
         peer.send_ctrl({"type": "hello", "name": self.args.name,
                         "client": "semface-app", "renderer": self.args.renderer,
                         "motion_formats": ["S", "Q"] + (["R"] if self._motion_tag is not None else []),
-                        "motion_tables": self._motion_tag,
+                        "motion_tables": self._motion_hello_tag,
+                        "motion_tables_known": ([self._motion_tag]
+                                                + sorted(t for t in self._motion_known if t != self._motion_tag)
+                                                if self._motion_tag is not None else []),
                         "audio": "opus-relay", "bundle": self.args.bundle})
         peer.send_ctrl(self._state_msg())
         peer.send_reference(self._ref_set_id, self.reference_jpegs)
@@ -2434,6 +2470,9 @@ def parse_args(argv=None):
                    help="Shared secret the server requires (or set TRANSLATION_TOKEN)")
     g.add_argument("--opus-kbps", type=float, default=24.0,
                    help="Opus bitrate of the voice you send")
+    g.add_argument("--opus-enrol-kbps", type=float, default=64.0,
+                   help="Opus bitrate until the translation server has learnt your voice (the first ~15 s "
+                        "of speech, at most 60 s), for a closer voice clone; 0 = off")
     g.add_argument("--voice-transport", choices=["rtc", "ws"], default="rtc",
                    help="How voice reaches the server: `rtc` = WebRTC datachannel over "
                         "UDP (falls back to the WebSocket), `ws` = WebSocket only "

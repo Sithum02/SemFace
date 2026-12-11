@@ -47,7 +47,9 @@ Bundle 'R' (arithmetic-coded with frozen tables; little-endian header):
     offset size field
     0      1    magic b"R"
     1      1    tag of the probability tables (static_coder.MotionTables.tag);
-                a receiver drops a bundle whose tag it does not know
+                a receiver decodes with whichever shipped tables carry that tag
+                (static_coder.known_tables) and drops a bundle whose tag it
+                does not know
     2      1    count N (1..255)
     3      2    seq u16 of the first packet; packet k has seq + k
     5      4    t_ms u32 of the first packet
@@ -68,9 +70,10 @@ Bundle 'R' (arithmetic-coded with frozen tables; little-endian header):
                           Then the 2R residual bytes, raw.
 Intra and delta values, pose and blend, have their own tables, one row per
 channel. Nothing depends on an earlier message: the tables are static. The
-decoded packets are byte-identical to what 'Q' gives. On held-out codes,
-185 bits per code at N=3 against 323 for 'Q' (tools/fit_motion_tables.py);
-live on d11, 95 B per 3-code message against 139. The Bundler sends what
+decoded packets are byte-identical to what 'Q' gives. With the default
+tables (fitted on public HDTF train clips), 173 bits per code at N=3 against
+329 for 'Q' on the 54 HDTF test clips (tools/fit_motion_tables.py); live on
+d11 with the first tables, 95 B per 3-code message against 139. The Bundler sends what
 'Q' would whenever that is not larger, so 'R' never costs more.
 """
 from __future__ import annotations
@@ -457,10 +460,15 @@ def decode_bundle_r(buf: bytes, tables: Optional[sc.MotionTables] = None) -> lis
     buf = bytes(buf)
     if len(buf) < BUNDLE_HEADER_SIZE or buf[:1] != RBUNDLE_MAGIC:
         raise ValueError("not a SemFace 'R' motion bundle")
-    T = tables or sc.load_tables()
     _, tag, count, seq0, t0 = _BUNDLE_HDR.unpack_from(buf, 0)
-    if tag != T.tag:
-        raise ValueError(f"'R' bundle coded with unknown tables (tag {tag}, have {T.tag})")
+    if tables is None:                              # any shipped tables, picked by the bundle's tag
+        T = sc.tables_for_tag(tag)
+        if T is None:
+            raise ValueError(f"'R' bundle coded with unknown tables (tag {tag}, have {sorted(sc.known_tables())})")
+    else:
+        T = tables
+        if tag != T.tag:
+            raise ValueError(f"'R' bundle coded with other tables (tag {tag}, given {T.tag})")
     if count == 0:
         raise ValueError("empty bundle")
     get, ctx = sc.get_int, sc.blend_ctx
@@ -633,6 +641,14 @@ def to_legacy(message: bytes) -> bytes:
     return pack_packets(decode_bundle_r(message), "Q")
 
 
+def recode_r(message: bytes, tables: sc.MotionTables) -> bytes:
+    """An 'R' message re-coded with other tables, for a peer that holds only those (it may come out as 'Q',
+    as pack_packets decides). Messages already coded with `tables`, and non-'R' messages, come back unchanged."""
+    if bytes(message[:1]) != RBUNDLE_MAGIC or message[1] == tables.tag:
+        return message
+    return pack_packets(decode_bundle_r(message), "R", tables=tables)
+
+
 def bundle_sizes(packets: Iterable[bytes], n: int, *, delta: bool = True, fmt: str = "Q") -> list[int]:
     """Message sizes for a packet stream cut into bundles of n (format 'Q',
     n = 1: the packets themselves). For rate tables; assumes consecutive seqs."""
@@ -644,6 +660,6 @@ __all__ = [
     "BUNDLE_MAGIC", "RBUNDLE_MAGIC", "BUNDLE_MAGICS", "FORMATS", "BUNDLE_VERSION", "BUNDLE_HEADER_SIZE",
     "MODE_PLAIN", "MODE_DELTA", "MAX_BUNDLE",
     "encode_bundle", "decode_bundle", "encode_bundle_r", "decode_bundle_r", "count_bundle_r",
-    "pack_packets", "to_legacy", "split_message", "is_bundle", "Bundler", "bundle_sizes",
+    "pack_packets", "to_legacy", "recode_r", "split_message", "is_bundle", "Bundler", "bundle_sizes",
     "datachannel_dtls_bytes", "datachannel_wire_bytes", "SACK_DTLS_BYTES", "SACK_WIRE_BYTES",
 ]

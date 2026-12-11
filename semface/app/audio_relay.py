@@ -227,7 +227,8 @@ class AudioRelay:
 
     def __init__(self, url: str, room: str, name: str, *, speaks: str = "en",
                  hear: Optional[str] = None, token: Optional[str] = None,
-                 bitrate_kbps: float = 24.0, transport: str = "rtc",
+                 bitrate_kbps: float = 24.0, enrol_kbps: Optional[float] = 64.0, enrol_max_s: float = 60.0,
+                 transport: str = "rtc",
                  ice_servers: Optional[list] = None,
                  on_voice: Callable[[str, int, np.ndarray, bool], None],
                  on_mouth: Optional[Callable[[str, bytes], None]] = None,
@@ -246,7 +247,16 @@ class AudioRelay:
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self.peer_id: Optional[str] = None
         self.connected = threading.Event()
-        self._enc = OpusEncoder(bitrate_kbps)           # raises early if Opus is missing
+        # The relay clones the voice from the first ~15 s it hears. Opus at 24 kbps costs that clone 0.037 ECAPA
+        # similarity to the real voice, at 64 kbps 0.008 (60 FLEURS speakers, 10 Dec, train/audio/opus_bitrate.py
+        # clone): so the uplink starts at `enrol_kbps` and drops to `bitrate_kbps` when the relay says the voice is
+        # final ("voice" notice), or after `enrol_max_s` of audio from a relay that never says so.
+        self.bitrate_kbps = float(bitrate_kbps)
+        self.enrol_kbps = float(enrol_kbps) if enrol_kbps and enrol_kbps > bitrate_kbps else None
+        self.enrol_max_s = float(enrol_max_s)
+        self._enc = OpusEncoder(self.enrol_kbps or self.bitrate_kbps)   # raises early if Opus is missing
+        self._want_kbps = self._enc.bitrate_kbps       # set by the event loop, applied by the audio thread
+        self._enrol_left_s = self.enrol_max_s if self.enrol_kbps else 0.0
         # 'V' voice and 'M' mouth frames, routed per speaker
         self.router = DownlinkRouter(on_voice, on_mouth, on_rx)
         self._resampler: Optional[_MicResampler] = None
@@ -297,6 +307,7 @@ class AudioRelay:
         from aiohttp import WSMsgType
         self._ws = ws
         self._reset_tx()
+        self._begin_enrolment()                         # a new connection: the relay learns the voice again
         self.connected.set()
         sender = asyncio.create_task(self._send_loop(ws))
         if self.transport == "rtc":
@@ -483,6 +494,12 @@ class AudioRelay:
             frame, self._buf = self._buf[:FRAME_SAMPLES], self._buf[FRAME_SAMPLES:]
             stamp = int(self._buf_t) & _MASK
             self._buf_t += FRAME_MS
+            if self._want_kbps != self._enc.bitrate_kbps:
+                self._enc.set_bitrate(self._want_kbps)
+            if self._enrol_left_s > 0:
+                self._enrol_left_s -= FRAME_MS / 1000.0
+                if self._enrol_left_s <= 0:             # no "voice" notice (an older relay): stop anyway
+                    self._want_kbps = self.bitrate_kbps
             try:
                 packet = self._enc.encode(frame)
             except Exception as exc:
@@ -502,6 +519,11 @@ class AudioRelay:
             except asyncio.QueueEmpty:
                 pass
         q.put_nowait(item)
+
+    def _begin_enrolment(self) -> None:
+        if self.enrol_kbps:
+            self._enrol_left_s = self.enrol_max_s
+            self._want_kbps = self.enrol_kbps
 
     def _reset_tx(self):
         self._buf = np.zeros(0, np.float32)
@@ -535,5 +557,11 @@ class AudioRelay:
                 self.on_caption(speaker, ev.get("utterance", 0), translation)
         elif kind == "translation":
             self._translation_done(ev.get("id"), None if ev.get("error") else ev.get("texts"))
+        elif kind == "voice":
+            if ev.get("final") and ev.get("speaker") in (None, self.peer_id) and self._enrol_left_s > 0:
+                self._enrol_left_s = 0.0
+                self._want_kbps = self.bitrate_kbps
+                log.info("voice relay has our voice (%.1f s reference): Opus %g kbps from now",
+                         float(ev.get("seconds") or 0), self.bitrate_kbps)
         elif kind == "joined":
             log.info("voice relay joined room %r", ev.get("room"))

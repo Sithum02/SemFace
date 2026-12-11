@@ -118,12 +118,13 @@ echo 'export SEMFACE_LIBOPUS=$HOME/semface_opus/usr/lib/x86_64-linux-gnu/libopus
 source ~/semface/env.sh && python -c "from semface.server import opus; print(opus.opus_source())"
 ```
 
-## 6. Download the models (server, ~7 GB into `$HF_HOME`)
+## 6. Download the models (server, ~11 GB into `$HF_HOME`)
 
 ```bash
 hf download mobiuslabsgmbh/faster-whisper-large-v3-turbo      # ASR, 1.6 GB (what "large-v3-turbo" maps to)
 hf download facebook/nllb-200-distilled-600M                  # MT, 2.4 GB
-hf download Qwen/Qwen3-TTS-12Hz-0.6B-Base                     # voice-clone TTS, 2.4 GB
+hf download Qwen/Qwen3-TTS-12Hz-1.7B-Base                     # voice-clone TTS (the relay's default since 10 Dec), 4.5 GB
+hf download Qwen/Qwen3-TTS-12Hz-0.6B-Base                     # smaller TTS for a 4 GB laptop (--tts-model), 2.4 GB
 python -c "from semface.speech.mt import ensure_ct2_model; print(ensure_ct2_model('facebook/nllb-200-distilled-600M', 'int8'))"   # converts NLLB to CTranslate2 once (~1 min, ~0.6 GB)
 echo 'export HF_HUB_OFFLINE=1' >> ~/semface/env.sh            # after this, never call the Hub at start-up
 ```
@@ -154,21 +155,29 @@ Expect `translated_packets` > 0 and `mouth_packets` > 0 in the printed summary. 
 
 - One Qwen3-TTS per RTX 6000.
 - Whisper and NLLB (both CTranslate2 int8_float16, ~3 GB together) on the RTX 5000.
-- LAM, if used, also goes on the RTX 5000.
+- The mouth model (`--mouth a2m`, the default; or LAM) also goes on the RTX 5000.
 
 ```bash
 python -m semface.server --host 0.0.0.0 --port 8770 \
-    --asr-device cuda:2 --mt-device cuda:2 --tts-devices cuda:0,cuda:1 --tts-dtype auto \
-    --delay 3 --mouth null
+    --asr-device cuda:2 --mt-device cuda:2 --tts-devices cuda:0,cuda:1 \
+    --mouth-device cuda:2
 ```
 
 Start-up loads and warms every model (about 1–2 min) and then logs `engine ready`. Each clause is logged to `outputs/server/units.jsonl`, including its start delay, lateness, TTS start, first and last audio, and the speed-up used. Test it as in step 7, without `--fake-models`. On the laptop, JFK translated correctly into Spanish.
 
-**TTS dtype on Turing.** `auto` picks **float32** on sm_75: bf16 is emulated there, and **float16 is refused** because Qwen3-TTS never emits its end code in fp16. On the laptop (sm_86), fp32 ran ~1.7× slower than bf16 (RTF 1.65 vs 0.95, with spill on 4 GB).
+**TTS dtype on Turing.** `auto` picks **float32** on sm_75: bf16 is emulated there, and **plain float16 is refused** because Qwen3-TTS never emits its end code in fp16. On the laptop (sm_86), fp32 ran ~1.7× slower than bf16 (RTF 1.65 vs 0.95, with spill on 4 GB).
 
-The RTX 6000 has 6× the laptop's memory bandwidth and no spill, so fp32 should be well under real time, but measure it. Run the WAV test once with `--tts-dtype float32` and once with `--tts-dtype bfloat16`, then compare `(last_audio_at - tts_started_at) / audio_s` in `units.jsonl`. Keep the faster one.
+**fp16 talker (default since 10 Dec).** On Turing the 28-layer talker runs in float16 and the code predictor stays in float32 (`semface/speech/fast_tts.py: use_float16_talker`; the code predictor is what overflows in fp16). Quality is unchanged and it is ~20 % faster: Qwen3-TTS-1.7B on a T4 goes from RTF 1.01 to 0.82, first audio 0.51 → 0.32 s. `--no-tts-fp16-talker` turns it off. The start-up log says `Qwen3-TTS-12Hz-1.7B-Base on cuda:0, dtype torch.float32 (float16 talker), fast path True`.
 
-**Delay D.** On the laptop, `--delay 3` was too tight. A clause is only ready ~3–5 s after its first word (clause length + 0.7 s pause + ASR step), before any TTS runs. If `lateness` in `units.jsonl` stays above 0, try `--delay 4`, or shorter clauses with `--max-unit 2`.
+**Models (10 Dec).** `--tts-model` defaults to Qwen3-TTS-1.7B: on 120 FLEURS sentences per language it beats 0.6B on UTMOS (3.59/3.53/3.10 vs 3.21/3.49/3.00, en/es/fr) and on WER in en and fr, for +40 ms first audio. It needs a GPU of its own to stay under real time (RTF ~1.0 on a GPU shared with training). `--mt-model` takes a Hub name or a fine-tuned folder; a folder gets its own CTranslate2 copy, named after the folder and its weights, so a retrained model is converted again. `--mt-compute-type float16` keeps the MT in fp16 instead of int8 weights.
+
+**Delay, listening and clauses (defaults since 11 Dec).** `--delay 4 --keep-up-margin 0.3 --asr-step 0.3 --pause 0.5 --max-unit 3 --asr-silence silero --asr-agree 3 --asr-prompt-chars 0 --asr-idle-keep 2`. Measured with the real models on the deployment layout (TTS alone on an RTX 6000; ASR, MT and mouth on another GPU; `paper/results/07_speech.md` 7.12-7.14):
+
+- A listener hears a clause **~6.4 s (p50) after its first word** (en to es; es to en 7.1 s), that is about 3 s after its last one. Most of it is the clause itself. Shorter clauses (`--max-unit 2`) save ~0.9 s and cost ~2.3 BLEU; longer ones (5) add ~0.5 s for ~1.1 BLEU.
+- Live word error rate: 6.8 / 5.4 / 11.6 % (en / es / fr, 215 unseen FLEURS sentences each), against 5.4 / 3.7 / 9.3 % for Whisper on whole sentences.
+- If `underruns` appear in `units.jsonl` (a slower or shared TTS GPU), raise `--keep-up-margin` or D.
+
+**Our translator.** The relay uses `weights/mt/nllb13_kd` (NLLB-1.3B, fine-tuned and distilled by us) if that folder exists, else `facebook/nllb-200-distilled-1.3B`. It is 5 GB, so it is not in git; on the server it is a link: `mkdir -p weights/mt && ln -sfn ~/semface/outputs/audio/mt_ft/nllb13_kd/best weights/mt/nllb13_kd`.
 
 ## 9. Reaching the relay from the laptop
 
@@ -210,9 +219,9 @@ It writes these files to `outputs\send_wav\server_jfk\`:
 - `packets.csv`, `captions.jsonl` and `mouth.jsonl`;
 - `summary.json`, with the clause start delays.
 
-## 10. Optional: LAM_Audio2Expression mouth driver (server)
+## 10. LAM_Audio2Expression mouth driver (optional; the default was LAM for part of 10 Dec, now our own model, §11)
 
-Without LAM, the relay sends mouth packets from the loudness of the translated speech (`--mouth null`). LAM (Apache-2.0) predicts 52 ARKit blendshapes from the audio.
+The relay drives the avatar's mouth from the translated speech. LAM (Apache-2.0) predicts 52 ARKit blendshapes from the audio (`--mouth lam`); `--mouth null` uses the loudness instead. On the 54 HDTF test clips (32 unseen people) LAM's jawOpen follows the tracked real mouth at r = 0.37 (0.46 at its best lag, 40 ms early), the loudness driver at r = −0.03 (`train/audio/mouth_eval.py`, `outputs/audio/mouth_eval/summary.json` on the server). Our own model (§11) reaches 0.60 on the same measure, so LAM is no longer needed; this section stays for comparisons.
 
 Its own `requirements.txt` pins transformers 4.36 and numpy 1.26, and would break the speech stack, so **do not install it**. Install only its four small extras.
 
@@ -229,10 +238,40 @@ cd ~/semface
 uv pip install addict "yapf==0.40.1" termcolor omegaconf
 ```
 
-- **Run with LAM:** add `--mouth lam --mouth-device cuda:2`.
+- **Device:** `--mouth-device cuda:2` (default `cuda:0`); LAM runs ~17× real time on a shared RTX 6000.
 - **If LAM fails to load,** the relay logs it and falls back to `null`.
-- **If the error mentions `weights_only`** (torch ≥ 2.6 refuses pickled checkpoints by default), the file is trusted, so add `export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1` to `env.sh`.
+- **Fixed in `semface/server/mouth.py` (10 Dec):** LAM's checkpoint is loaded with `weights_only=False` only while LAM is built (torch ≥ 2.6 refuses it otherwise; no `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD` needed), and its wav2vec2 encoder is switched to eager attention (with transformers 4.57 under SDPA every chunk failed with "faided to predict expression").
 - **If the Hugging Face download fails,** use the mirrors on the LAM README: the `wget …oss-cn-hangzhou…/LAM_audio2exp_*.tar` URLs.
+
+## 11. Our own audio → mouth model (`--mouth a2m`, the default since 10 Dec)
+
+`semface/server/mouth_net.py` + `NetMouthDriver` in `mouth.py`: a frozen speech encoder (wav2vec2 / HuBERT family) and a small conv head (2.2 M parameters) trained on public HDTF (`train/audio/mouth_train.py`). Unlike LAM, it predicts the 22 mouth channels **relative to the speaker's neutral face**, the space webcam codes use and the receiver merges the mouth into.
+
+- **Streaming:** 0.4 s chunks, each from a 2.2 s window (1.6 s before, 0.2 s after; silence outside the clause). A chunk's frames go out 0.2 s after its audio is complete; the TTS runs ahead of playout, so they still arrive before their audio plays.
+- **Train** (HDTF prepared under `~/semface_data/hdtf/prep`; ~25 min on an RTX 6000), then **score** on the HDTF test people with the relay's own driver:
+
+```bash
+python -m train.audio.mouth_train --encoder facebook/wav2vec2-base-960h --out outputs/audio/a2m/w2v2
+python -m train.audio.mouth_train calibrate --ckpt outputs/audio/a2m/w2v2/best.pt --out outputs/audio/a2m/w2v2/best_cal.pt
+python -m train.audio.mouth_eval --drivers a2m --a2m outputs/audio/a2m/w2v2/best_cal.pt
+```
+
+- **Calibrate** (the middle line): L1 training damps the output (predicted spread 0.2–0.8× the real one), so `calibrate` fits a per-channel gain on the val people (least-squares slope, stored in the checkpoint) that restores the amplitude. On test (v1), RMSE 0.0552 → 0.0540 and jaw spread 0.78 → 0.91× the real one; correlations do not change. v2: RMSE 0.0550 → 0.0539, jaw spread 0.76 → 0.89×. The installed file is calibrated.
+
+- **Results** (10 Dec; 54 HDTF test clips, 32 people unseen in training, through the relay's own driver; target = the webcam-code mouth, i.e. smoothed and relative to neutral):
+
+| driver | jawOpen r | jawOpen r, best lag | mean r, 10 channel groups | MAE (22 ch.) | speed |
+|---|---|---|---|---|---|
+| loudness (`null`) | −0.01 | 0.12 | −0.00 | 0.043 | 553× RT |
+| LAM (`lam`) | 0.33 | 0.45 | 0.16 | 0.097 | 34× RT |
+| ours, wav2vec2-base-960h | 0.65 | 0.71 | 0.45 | 0.0176 | 29× RT |
+| ours, mHuBERT-147 (v1) | 0.66 | 0.72 | 0.47 | 0.0175 | 30× RT |
+| **ours, mHuBERT-147 v2, calibrated (installed)** | **0.68** | – | **0.47** | 0.0180 | 30× RT |
+
+- **v2** (installed 10 Dec 17:23) also trains on sped-up copies (1.15×, 1.3×; the relay's catch-up rate), dropout 0.3: at 1.3× jaw r 0.65 / groups 0.44 (v1 0.59 / 0.40). Training command: add `--speeds 1 1.15 1.3 --dropout 0.3 --steps 10000`. v1 is kept as `weights/mouth/a2m_v1.pt` (server and laptop, not in git).
+
+- **Run:** it is the default: `--mouth a2m --mouth-net weights/mouth/a2m.pt` (with `--mouth-device`). `weights/mouth/a2m.pt` (8.7 MB, md5 d55e457b, v2, calibrated) is in git; it holds only the head. The encoder comes from the Hugging Face cache: download `utter-project/mHuBERT-147` once (with `HF_HUB_OFFLINE=0`) and keep only `config.json`, `preprocessor_config.json` and `model.safetensors`; the rest of that repo is 7 GB.
+- If the file or the encoder is missing, the relay logs it and falls back to `null`.
 
 ## Troubleshooting
 

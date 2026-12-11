@@ -52,7 +52,13 @@ P_ONE = 1 << P_BITS                  # probabilities are of a 0 bit, in 1/4096
 MAX_EG_ZEROS = 40                    # longest Exp-Golomb prefix a decoder accepts
 
 TABLES_DIR = Path(__file__).resolve().parent / "tables"
-DEFAULT_TABLES = TABLES_DIR / "motion_r1.npz"
+# Every tables/motion_r*.npz ships, and a receiver decodes a bundle with whichever of them its tag names
+# (known_tables). A sender codes with DEFAULT_TABLES when the peer holds them, else with tables both hold.
+#   motion_r1.npz  tag 88:  1,313 webcam codes of one person (7 Dec); what every client before 10 Dec has
+#   motion_r2.npz  tag 167: 1.08 M codes of the 342 public HDTF train clips (10 Dec); -9.4 % bits at N=3 on
+#                           the 54 HDTF test clips, -6 % on 3 public clips of other people
+LEGACY_TABLES = TABLES_DIR / "motion_r1.npz"
+DEFAULT_TABLES = TABLES_DIR / "motion_r2.npz"
 
 # Group name -> number of modelled buckets K. Blend values are 8-bit (0..255),
 # pose int16, dt in ms.
@@ -345,11 +351,29 @@ def fit_tables(counts: CountTables, *, alpha: float = 0.5, beta: float = 30.0,
 
 @lru_cache(maxsize=4)
 def load_tables(path: Optional[str] = None) -> MotionTables:
-    """The shipped tables (cached)."""
+    """The default tables a sender codes with, or the tables in `path` (cached)."""
     return MotionTables.load(DEFAULT_TABLES if path is None else path)
+
+
+@lru_cache(maxsize=1)
+def known_tables() -> dict[int, MotionTables]:
+    """Every shipped table set (TABLES_DIR/motion_r*.npz) by tag: what a receiver decodes. Two files with one tag
+    would make a bundle ambiguous, so that is an error."""
+    out: dict[int, MotionTables] = {}
+    for path in sorted(TABLES_DIR.glob("motion_r*.npz")):
+        T = MotionTables.load(path)
+        if T.tag in out:
+            raise ValueError(f"{path.name} has tag {T.tag}, like another shipped table file")
+        out[T.tag] = T
+    return out
+
+
+def tables_for_tag(tag: int) -> Optional[MotionTables]:
+    """The shipped tables with this tag, or None."""
+    return known_tables().get(tag)
 
 
 __all__ = ["StaticEncoder", "StaticDecoder", "CountingEncoder", "put_int", "get_int", "bucket_of",
            "BUCKET_LO", "BUCKET_EB", "MotionTables", "CountTables", "fit_tables", "load_tables",
            "make_lut", "quantise_probs", "blend_ctx", "GROUPS", "K_POSE", "K_BLEND", "K_TIME",
-           "N_CTX", "DEFAULT_TABLES"]
+           "N_CTX", "DEFAULT_TABLES", "LEGACY_TABLES", "TABLES_DIR", "known_tables", "tables_for_tag"]

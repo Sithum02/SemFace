@@ -58,7 +58,7 @@ class NllbBackend:
     """NLLB-200 (any-to-any). "nllb-ct2" = CTranslate2 (int8 on the CPU, int8_float16 on a GPU)."""
 
     def __init__(self, backend: str = "nllb-ct2", device: str = "cpu", beam: int = 1,
-                 model: str = "facebook/nllb-200-distilled-600M"):
+                 model: str = "facebook/nllb-200-distilled-600M", compute_type: str = "int8_float16"):
         from semface.speech.config import MTConfig
         from semface.speech.mt import create_translator
 
@@ -66,7 +66,7 @@ class NllbBackend:
             raise ValueError("the relay needs an any-to-any MT backend: nllb or nllb-ct2")
         gpu = device.startswith("cuda")
         cfg = MTConfig(backend=backend, model=model, num_beams=beam, device=device if gpu else "cpu",
-                       ct2_device=device if gpu else "cpu", ct2_compute_type="int8_float16" if gpu else "int8")
+                       ct2_device=device if gpu else "cpu", ct2_compute_type=compute_type if gpu else "int8")
         self.translator = create_translator(cfg, "en", "es")
 
     def translate(self, texts: list[str], source: str, target: str) -> list[str]:
@@ -77,20 +77,24 @@ class NllbBackend:
 
 
 class QwenBackend:
-    """Qwen3-TTS voice cloning; dtype "auto" = bfloat16 on Ampere+, float32 on Turing (see tts.resolve_dtype)."""
+    """Qwen3-TTS voice cloning; dtype "auto" = bfloat16 on Ampere+, float32 on Turing (see tts.resolve_dtype),
+    there with the talker in float16 unless float16_talker is False."""
 
     streaming = True
 
     def __init__(self, device: str = "cuda:0", dtype: str = "auto", mode: str = "xvector",
-                 model: str = "Qwen/Qwen3-TTS-12Hz-0.6B-Base", max_new_tokens: int | None = None):
+                 model: str = "Qwen/Qwen3-TTS-12Hz-1.7B-Base", max_new_tokens: int | None = None,
+                 float16_talker: bool = True):
         from semface.speech.config import TTSConfig
         from semface.speech.tts import QwenVoiceCloner
 
-        cfg = TTSConfig(model=model, device=device, dtype=dtype, mode=mode, max_new_tokens=max_new_tokens)
+        cfg = TTSConfig(model=model, device=device, dtype=dtype, mode=mode, max_new_tokens=max_new_tokens,
+                        float16_talker=float16_talker)
         self.cloner = QwenVoiceCloner(cfg)
         self.sample_rate = self.cloner.sample_rate
         self.streaming = self.cloner.fast  # without the CUDA-graph path a unit comes as one piece
-        log.info("Qwen3-TTS on %s, dtype %s, fast path %s", self.cloner.device, self.cloner.dtype, self.cloner.fast)
+        log.info("%s on %s, dtype %s%s, fast path %s", model.split("/")[-1], self.cloner.device, self.cloner.dtype,
+                 " (float16 talker)" if self.cloner.float16_talker else "", self.cloner.fast)
 
     def make_voice(self, reference: VoiceReference) -> Any:
         self.cloner.set_voice(reference)

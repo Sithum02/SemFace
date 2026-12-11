@@ -13,6 +13,10 @@ weights/*
 !weights/arkit_to_flame/
 weights/arkit_to_flame/*
 !weights/arkit_to_flame/gagavatar_synth.npz
+# the relay's audio->mouth head (8.7 MB; trained on public HDTF; the encoder comes from the Hub): keep it
+!weights/mouth/
+weights/mouth/*
+!weights/mouth/a2m.pt
 # top-level data/ only (train/data/ is code)
 /data/
 06.12.2026/
@@ -26,6 +30,7 @@ outputs/
 *.onnx
 *.engine
 *.task
+!weights/mouth/a2m.pt
 
 # media produced by runs
 *.mp4

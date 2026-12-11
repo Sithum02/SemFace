@@ -191,7 +191,10 @@ async def run(args) -> dict:
     rec, spk_rec = Recorder(t_start), Recorder(t_start)
     tasks = [asyncio.create_task(rec.run(listener)), asyncio.create_task(spk_rec.run(speaker))]
 
-    enc = opus.OpusEncoder(args.kbps)
+    # as the app (semface/app/audio_relay.py): the enrolment bitrate until the relay's "voice" notice, at most 60 s
+    enrol = args.enrol_kbps if args.enrol_kbps and args.enrol_kbps > args.kbps else None
+    enc = opus.OpusEncoder(enrol or args.kbps)
+    enrol_until, up_bytes = (60.0 if enrol else 0.0), {"enrol": 0, "steady": 0}
     t0_ms = int(time.monotonic() * 1000) & MASK32
     sent_at: dict[int, float] = {}  # t_ms -> seconds after start it was sent
     frames = wav.size // FRAME
@@ -199,7 +202,14 @@ async def run(args) -> dict:
     for k in range(frames):
         t_ms = (t0_ms + 20 * k) & MASK32
         sent_at[t_ms] = time.monotonic() - t_start
-        await speaker.send_bytes(pack_up(k + 1, t_ms, enc.encode(wav[k * FRAME:(k + 1) * FRAME])))
+        if enc.bitrate_kbps != args.kbps and (k * 0.02 >= enrol_until or any(
+                n.get("type") == "voice" and n.get("final") for n in spk_rec.notices)):
+            enc.set_bitrate(args.kbps)
+            enrol_until = k * 0.02
+            print(f"uplink {args.kbps:g} kbps from {enrol_until:.1f} s", flush=True)
+        payload = enc.encode(wav[k * FRAME:(k + 1) * FRAME])
+        up_bytes["enrol" if enc.bitrate_kbps != args.kbps else "steady"] += len(payload)
+        await speaker.send_bytes(pack_up(k + 1, t_ms, payload))
         await asyncio.sleep(max(0.0, t_start + (k + 1) * 0.02 - time.monotonic()))
     print(f"sent; listening {args.tail:.0f} s more for the translation to finish")
     await asyncio.sleep(args.tail)
@@ -210,10 +220,14 @@ async def run(args) -> dict:
     if hub is not None:
         await hub.close()
         engine.stop()
-    return save(args, wav, rec, spk_rec, sent_at, t0_ms)
+    uplink = {"enrol_kbps": enrol, "enrol_s": round(enrol_until if enrol else 0.0, 2), "kbps": args.kbps,
+              "enrol_payload_kbps": round(8 * up_bytes["enrol"] / max(enrol_until, 1e-9) / 1000, 2) if enrol else None,
+              "steady_payload_kbps": round(8 * up_bytes["steady"] / max(frames * 0.02 - (enrol_until if enrol else 0), 1e-9)
+                                           / 1000, 2)}
+    return save(args, wav, rec, spk_rec, sent_at, t0_ms, uplink)
 
 
-def save(args, wav, rec: Recorder, spk_rec: Recorder, sent_at: dict, t0_ms: int) -> dict:
+def save(args, wav, rec: Recorder, spk_rec: Recorder, sent_at: dict, t0_ms: int, uplink: dict | None = None) -> dict:
     import soundfile as sf
 
     out = Path(args.out)
@@ -270,6 +284,7 @@ def save(args, wav, rec: Recorder, spk_rec: Recorder, sent_at: dict, t0_ms: int)
         "mean_start_delay_s": round(float(np.mean(delays)), 3) if delays else None,
         "final_captions": [c["target_text"] for c in rec.captions if c["type"] == "utterance_end"],
         "notices": rec.notices + spk_rec.notices,
+        "uplink": uplink,
     }
     (out / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     return summary
@@ -284,6 +299,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--hear", default="es")
     p.add_argument("--token", default=None)
     p.add_argument("--kbps", type=float, default=24.0)
+    p.add_argument("--enrol-kbps", type=float, default=64.0,
+                   help="Opus bitrate until the relay's 'voice' notice (as the app); 0 = off")
     p.add_argument("--tail", type=float, default=10.0, help="seconds to keep listening after the WAV ends")
     p.add_argument("--out", default=None)
     g = p.add_argument_group("in-process relay (no network)")

@@ -97,3 +97,9 @@ if __name__ == "__main__":
                 print("FAIL", name)
                 traceback.print_exc()
     sys.exit(1 if failed else 0)
+
+
+def test_voice_notice_tells_the_speaker_their_voice_is_ready():
+    from semface.server.protocol import msg_voice
+    assert msg_voice("p1", True, 9.4567) == {"type": "voice", "speaker": "p1", "final": True, "seconds": 9.46}
+    assert msg_voice("p1", False, 3)["final"] is False

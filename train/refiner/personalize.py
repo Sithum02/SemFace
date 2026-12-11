@@ -93,6 +93,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--pairs", default=str(POOL_V2 if POOL_V2.is_file() else ""),
                     help="FLAME code pool (default: map v2's, else train.py's default)")
     ap.add_argument("--out-root", default=str(OUT_ROOT))
+    ap.add_argument("--perceptual", choices=("none", "auto", "lpips-vgg", "lpips-alex"), default="none",
+                    help="LPIPS term (train.py's --perceptual). Off by default: the measured recipe is without it, and on "
+                         "the 4 GB RTX 2050 LPIPS-VGG needs 5.2 GB, spills to shared memory and runs 4.6 s/step instead "
+                         "of ~0.4 (10 Dec). train.py's own 'auto' turns it on whenever the backbone is cached.")
     ap.add_argument("--check", action=argparse.BooleanOptionalAction, default=True,
                     help="measure the shared and the personal refiner on held-out expressions")
     args = ap.parse_args(argv)
@@ -126,10 +130,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             "--steps", str(args.steps), "--batch", str(args.batch), "--buffer", "64", "--fresh", "2",
             "--teacher-chunk", "1", "--val", "8", "--log-every", "100", "--ckpt-every", str(args.steps),
             "--sample-every", str(args.steps), "--run-dir", str(out / "run"), "--out", str(out / "refiner.pt"),
-            *(["--w-id", str(args.w_id)] if args.w_id > 0 else [])])
+            "--perceptual", args.perceptual, *(["--w-id", str(args.w_id)] if args.w_id > 0 else [])])
     _free_gpu()
     after = check(out / "refiner.pt", "personal") if args.check else None
     report = {"name": args.name, "student": student.name, "steps": args.steps, "lr": args.lr, "w_id": args.w_id,
+              "perceptual": args.perceptual,
               "minutes": round((time.time() - t0) / 60, 1),
               "shared": before, "personal": after}
     (out / "report.json").write_text(json.dumps(report, indent=2))

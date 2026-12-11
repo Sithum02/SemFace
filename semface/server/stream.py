@@ -50,7 +50,11 @@ class LiveDelayScheduler(ConstantDelayScheduler):
     max(src_start + D, first audio, previous end + gap); length estimated from the characters
     (learned on earlier clauses) until it is known; start pushed back until the rest of the stream
     is expected to arrive before it is needed (rate from this clause's own pieces once it has two).
+    When that keep-up rule sets the start (a late clause), `keep_up_margin_s` more is added: the rate is a
+    point estimate, and without slack a slower stretch of generation stalls the voice mid-clause.
     """
+
+    keep_up_margin_s: float = 0.0
 
     def plan(self, unit: SourceUnit, translation: str, chunks: list[tuple[float, float]],
              next_source: SourceUnit | None, finished: bool) -> tuple[float, float, float]:
@@ -65,8 +69,8 @@ class LiveDelayScheduler(ConstantDelayScheduler):
             return start, fit_speedup(generated, deadline - start, self.max_speedup), deadline
         natural = max(generated, self._estimate_seconds(translation, start))
         speedup = fit_speedup(natural, deadline - start, self.max_speedup)
-        start = max(start, self._keep_up_start(list(chunks), natural, speedup, start))
-        return start, speedup, deadline
+        keep = self._keep_up_start(list(chunks), natural, speedup, start) + self.keep_up_margin_s
+        return max(start, keep), speedup, deadline
 
     def finish(self, done: TranslatedUnit, end: float) -> None:
         """The clause has been fully placed and ends at `end`: later clauses start after it."""
@@ -119,6 +123,7 @@ class TranslatedStream:
         self.loop = speaker.loop
         self.scheduler = LiveDelayScheduler(self.cfg.delay_s, self.cfg.max_speedup, self.cfg.min_gap_s,
                                             stream_rtf=self.cfg.stream_rtf_prior)
+        self.scheduler.keep_up_margin_s = self.cfg.keep_up_margin_s
         self.encoder = OpusEncoder()
         self.mouth = self.engine.mouth()
         self.closed = False

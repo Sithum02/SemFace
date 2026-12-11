@@ -77,8 +77,27 @@ class WhisperASR:
         for s in segments:
             if (s.no_speech_prob > 0.6 and s.avg_logprob < -0.7) or s.avg_logprob < -1.2 or s.compression_ratio > 2.4:
                 continue
-            words.extend(TimedText(w.start, w.end, w.word.strip()) for w in s.words or () if w.word.strip())
+            words.extend(_join_parts([(w.start, w.end, w.word) for w in s.words or ()], language))
         return words
 
     def close(self):
         del self.model
+
+
+_NO_SPACES = {"zh", "ja", "yue", "th", "lo", "my"}
+
+
+def _join_parts(parts: list[tuple[float, float, str]], language: str) -> list[TimedText]:
+    """faster-whisper's word pieces as whole words. It starts a new piece at an apostrophe or a hyphen, without a
+    leading space: " l" + "'USOC", " ville" + "-état". Joined with spaces later, those reached the translator as
+    "l 'USOC" (10 Dec: every French elision)."""
+    words: list[TimedText] = []
+    for start, end, text in parts:
+        piece = text.strip()
+        if not piece:
+            continue
+        if words and not text[:1].isspace() and language not in _NO_SPACES:
+            words[-1] = TimedText(words[-1].start, end, words[-1].text + piece)
+        else:
+            words.append(TimedText(start, end, piece))
+    return words

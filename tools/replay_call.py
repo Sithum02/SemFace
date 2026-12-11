@@ -422,17 +422,17 @@ def parse_args(argv=None) -> argparse.Namespace:
 
 
 def check_motion_tables(rec: CallRecording) -> None:
-    """'R' motion decodes only with the tables it was coded with."""
-    tag = rec.header.get("motion_tables")
+    """'R' motion decodes only with the tables it was coded with (any shipped set, picked by each bundle's tag)."""
     try:
-        from semface.code.static_coder import load_tables
-        have = load_tables().tag
+        from semface.code.static_coder import known_tables
+        have = set(known_tables())
     except Exception:
-        have = None
-    if tag is not None and have != tag and \
-            any(r.data[:1] == b"R" for r in rec.iter_records(("motion",))):
-        print(f"(warning: this call's 'R' motion was coded with motion tables {tag} and this "
-              f"checkout has {have}; those faces will not move)")
+        have = set()
+    used = {r.data[1] for r in rec.iter_records(("motion",)) if r.data[:1] == b"R" and len(r.data) > 1}
+    missing = sorted(used - have)
+    if missing:
+        print(f"(warning: this call's 'R' motion was coded with motion tables {missing} and this "
+              f"checkout has {sorted(have)}; those faces will not move)")
 
 
 def replay(args: argparse.Namespace, rec: CallRecording) -> int:

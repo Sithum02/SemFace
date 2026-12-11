@@ -25,27 +25,45 @@ def build_parser() -> argparse.ArgumentParser:
     g = p.add_argument_group("timing")
     g.add_argument("--delay", type=float, default=d.delay_s, help="constant delay D in seconds (default %(default)s)")
     g.add_argument("--max-speedup", type=float, default=d.max_speedup)
+    g.add_argument("--keep-up-margin", type=float, default=d.keep_up_margin_s,
+                   help="extra start delay (s) when the TTS stream, not D, decides a clause's start")
     g.add_argument("--asr-step", type=float, default=d.asr_step_s, help="Whisper re-read interval (s)")
+    g.add_argument("--asr-silence", default=d.asr_silence, choices=["silero", "energy"], help="what confirms a pause")
+    g.add_argument("--no-asr-anchor", action="store_true", help="find committed words by time instead of by text")
+    g.add_argument("--asr-edge", type=float, default=d.asr_edge_s, help="hold back a last word this close to the end (s)")
+    g.add_argument("--asr-agree", type=int, default=d.asr_agree, help="readings in a row that must agree on a word")
+    g.add_argument("--asr-prompt-chars", type=int, default=d.asr_prompt_chars, help="committed text given to Whisper")
+    g.add_argument("--asr-idle-keep", type=float, default=d.asr_idle_keep_s, help="audio kept while nothing is heard (s)")
+    g.add_argument("--asr-trim-min", type=float, default=d.asr_trim_min_s,
+                   help="keep a finished sentence's audio as context until the buffer is this long (s)")
     g.add_argument("--max-unit", type=float, default=d.max_unit_s, help="clause length before a split is sought (s)")
+    g.add_argument("--pause", type=float, default=d.pause_s, help="silence that ends a clause (s)")
+    g.add_argument("--min-unit", type=float, default=d.min_unit_s, help="shortest clause released on a pause (s)")
     g.add_argument("--max-lateness", type=float, default=d.max_lateness_s)
     g = p.add_argument_group("models")
     g.add_argument("--fake-models", action="store_true", help="CPU stand-ins, no GPU or downloads (testing)")
     g.add_argument("--asr-model", default=d.asr_model)
     g.add_argument("--asr-device", default=d.asr_device)
     g.add_argument("--asr-beam", type=int, default=d.asr_beam)
-    g.add_argument("--mt-device", default=d.mt_device, help='"cuda:N" (CTranslate2 int8_float16) or "cpu" (int8)')
+    g.add_argument("--mt-model", default=d.mt_model, help="NLLB Hub name or fine-tuned model folder")
+    g.add_argument("--mt-device", default=d.mt_device, help='"cuda:N" (CTranslate2, --mt-compute-type) or "cpu" (int8)')
+    g.add_argument("--mt-compute-type", default=d.mt_compute_type, choices=["int8_float16", "float16"])
     g.add_argument("--mt-beam", type=int, default=d.mt_beam)
+    g.add_argument("--tts-model", default=d.tts_model, help="Qwen3-TTS Base model (Hub name or folder)")
     g.add_argument("--tts-devices", type=_devices, default=d.tts_devices, help="comma list, one TTS model each")
     g.add_argument("--tts-dtype", default=d.tts_dtype, choices=["auto", "float32", "bfloat16"],
                    help="auto = bfloat16 on Ampere+, float32 on Turing (Quadro RTX); float16 breaks Qwen3-TTS")
+    g.add_argument("--no-tts-fp16-talker", action="store_true",
+                   help="on Turing keep the whole TTS in float32 (default: talker in float16, ~20%% faster)")
     g.add_argument("--tts-mode", default=d.tts_mode, choices=["xvector", "icl"])
     g.add_argument("--enrol-seconds", type=float, default=d.enrol_seconds)
     g.add_argument("--condition-reference", action="store_true")
     g = p.add_argument_group("mouth")
-    g.add_argument("--mouth", default=d.mouth, choices=["null", "lam", "none"])
+    g.add_argument("--mouth", default=d.mouth, choices=["null", "lam", "a2m", "none"])
     g.add_argument("--mouth-device", default=d.mouth_device)
     g.add_argument("--lam-dir", default=d.lam_dir)
     g.add_argument("--lam-weight", default=d.lam_weight)
+    g.add_argument("--mouth-net", default=d.mouth_net, help="checkpoint of our audio->mouth model (--mouth a2m)")
     p.add_argument("--log-dir", default=d.log_dir, help="per-clause timing log folder ('' = off)")
     p.add_argument("-v", "--verbose", action="store_true")
     return p
@@ -54,12 +72,19 @@ def build_parser() -> argparse.ArgumentParser:
 def config_from_args(args: argparse.Namespace) -> ServerConfig:
     return ServerConfig(
         host=args.host, port=args.port, token=args.token, rtc=not args.no_rtc, stun=tuple(args.stun),
-        delay_s=args.delay, max_speedup=args.max_speedup, asr_step_s=args.asr_step, max_unit_s=args.max_unit,
+        delay_s=args.delay, max_speedup=args.max_speedup, keep_up_margin_s=args.keep_up_margin, asr_step_s=args.asr_step, max_unit_s=args.max_unit,
+        pause_s=args.pause, min_unit_s=args.min_unit,
+        asr_silence=args.asr_silence, asr_anchor=not args.no_asr_anchor, asr_edge_s=args.asr_edge,
+        asr_agree=args.asr_agree, asr_trim_min_s=args.asr_trim_min,
+        asr_prompt_chars=args.asr_prompt_chars, asr_idle_keep_s=args.asr_idle_keep,
         max_lateness_s=args.max_lateness, fake_models=args.fake_models, asr_model=args.asr_model,
-        asr_device=args.asr_device, asr_beam=args.asr_beam, mt_device=args.mt_device, mt_beam=args.mt_beam,
-        tts_devices=tuple(args.tts_devices), tts_dtype=args.tts_dtype, tts_mode=args.tts_mode,
+        asr_device=args.asr_device, asr_beam=args.asr_beam, mt_model=args.mt_model, mt_device=args.mt_device,
+        mt_compute_type=args.mt_compute_type, mt_beam=args.mt_beam, tts_model=args.tts_model,
+        tts_devices=tuple(args.tts_devices), tts_dtype=args.tts_dtype, tts_fp16_talker=not args.no_tts_fp16_talker,
+        tts_mode=args.tts_mode,
         enrol_seconds=args.enrol_seconds, condition_reference=args.condition_reference, mouth=args.mouth,
         mouth_device=args.mouth_device, lam_dir=args.lam_dir, lam_weight=args.lam_weight,
+        mouth_net=args.mouth_net,
         log_dir=args.log_dir or None,
     )
 

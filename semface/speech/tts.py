@@ -59,8 +59,14 @@ class QwenVoiceCloner:
         self.sample_rate = self.model.model.speech_tokenizer.get_output_sample_rate()
         if self.config.text_embedding_on_cpu:
             fast_tts.move_text_embedding_to_cpu(self.model)
+        fast = self.config.fast and self.config.batch_size == 1
+        # Stock qwen-tts is not run with the mixed talker; only the CUDA-graph fast path was measured with it.
+        self.float16_talker = (fast and self.config.float16_talker and self.dtype == torch.float32
+                               and device.startswith("cuda"))
+        if self.float16_talker:
+            fast_tts.use_float16_talker(self.model)
         self._fast = None
-        if self.config.fast and self.config.batch_size == 1 and fast_tts.supported(self.model):
+        if fast and fast_tts.supported(self.model):
             self._fast = fast_tts.FastQwenTTS(self.model, cache_tokens=self.config.cache_tokens)
         self._voice = None
         self._silence_db = 0.0

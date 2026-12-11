@@ -312,6 +312,60 @@ def test_shipped_tables_are_small_and_consistent():
     assert not any(p in gi for p in ("*.npz", "semface/", "semface/code/tables/", "tables/"))
 
 
+def test_every_shipped_table_set_decodes_by_tag():
+    known = sc.known_tables()
+    assert len(known) >= 2                                      # the legacy set and the default
+    assert sc.load_tables().tag in known and sc.load_tables(str(sc.LEGACY_TABLES)).tag in known
+    for path in sorted(sc.TABLES_DIR.glob("motion_r*.npz")):
+        assert path.stat().st_size < 8192
+    pkts = packets(smooth_codes(6, seed=3))
+    for tag, T in known.items():
+        msg = B.encode_bundle_r(pkts[:3], T)
+        assert msg[1] == tag and B.decode_bundle_r(msg) == pkts[:3] and B.split_message(msg) == pkts[:3]
+        for U in known.values():                                # re-coding for a peer with other tables
+            out = B.recode_r(msg, U)
+            assert B.split_message(out) == pkts[:3]
+            assert out[:1] != b"R" or out[1] == U.tag
+    assert B.recode_r(b"Q-not-an-R-message", sc.load_tables()) == b"Q-not-an-R-message"
+
+
+def test_call_client_codes_each_peer_with_tables_it_holds():
+    """New clients send 'R' with the default tables to new peers, with the legacy tables to a pre-10-Dec peer
+    (which announces only motion_tables), and 'Q' to a peer without 'R'; their hello lets an old peer send 'R'."""
+    from semface.app import client as C
+    new, old = sc.load_tables().tag, sc.load_tables(str(sc.LEGACY_TABLES)).tag
+    assert new != old
+    app = C.ConferenceApp.__new__(C.ConferenceApp)
+    app._motion_tag, app._motion_known, app._motion_hello_tag = new, sc.known_tables(), old
+    app.recorder = None
+    app.loop = type("Loop", (), {"call_soon_threadsafe": lambda self, f, *a: f(*a)})()
+    got = {}
+    app.peers = {p: type("Peer", (), {"send_motion": lambda self, m, p=p: got.setdefault(p, []).append(m)})()
+                 for p in ("new", "old", "q")}
+    hellos = {"new": {"motion_formats": ["S", "Q", "R"], "motion_tables": old, "motion_tables_known": [new, old]},
+              "old": {"motion_formats": ["S", "Q", "R"], "motion_tables": old},
+              "q": {"motion_formats": ["S", "Q"]}}
+    app.remotes = {}
+    for p, hello in hellos.items():
+        r = C.RemoteState.__new__(C.RemoteState)
+        r.motion_tag = app._pick_motion_tag(hello)
+        r.motion_r = r.motion_tag is not None
+        app.remotes[p] = r
+    assert [app.remotes[p].motion_tag for p in ("new", "old", "q")] == [new, old, None]
+    assert app._pick_motion_tag({"motion_formats": ["R"], "motion_tables_known": [250]}) is None   # nothing shared
+    assert app._pick_motion_tag({"motion_formats": ["R"], "motion_tables": 250}) is None
+
+    pkts = packets(smooth_codes(3, seed=5))
+    msg = B.pack_packets(pkts, "R")                             # what our Bundler makes
+    assert msg[:1] == b"R" and msg[1] == new
+    app._broadcast_motion(msg)
+    assert got["new"] == [msg]
+    assert got["old"][0][1] == old or got["old"][0][:1] != b"R"
+    assert got["q"][0][:1] != b"R"
+    for p in got:
+        assert B.split_message(got[p][0]) == pkts
+
+
 def test_fitting_from_counts_round_trips(tmp_path):
     counts = sc.CountTables()
     for seed in range(4):
@@ -323,9 +377,12 @@ def test_fitting_from_counts_round_trips(tmp_path):
     pkts = packets(smooth_codes(5, seed=9))
     msg = B.encode_bundle_r(pkts, T2)
     assert B.decode_bundle_r(msg, T) == pkts
-    if T.tag != sc.load_tables().tag:
+    if T.tag not in sc.known_tables():
         with pytest.raises(ValueError):
-            B.decode_bundle_r(msg)                              # other tables: refused
+            B.decode_bundle_r(msg)                              # tables nobody ships: refused
+    other = next(U for U in sc.known_tables().values() if U.tag != T.tag)
+    with pytest.raises(ValueError):
+        B.decode_bundle_r(msg, other)                           # other tables given: refused
 
 
 def test_fit_tool_on_a_synthetic_clip(tmp_path):

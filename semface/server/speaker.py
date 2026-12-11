@@ -23,12 +23,12 @@ import numpy as np
 
 from semface.speech.audio import condition_reference, select_reference
 from semface.speech.live.segmenter import ClauseSegmenter
-from semface.speech.live.streaming_asr import LocalAgreementTranscriber
+from semface.speech.live.streaming_asr import LocalAgreementTranscriber, silero_silence
 from semface.speech.live.units import SourceUnit
 
 from .audio import Resampler
 from .opus import OpusDecoder
-from .protocol import SAMPLE_RATE, UpPacket
+from .protocol import SAMPLE_RATE, UpPacket, msg_voice
 from .stream import TranslatedStream
 from .timeline import StreamClock, UpstreamTimeline
 
@@ -206,10 +206,14 @@ class SpeakerPipeline:
             gen, t0 = self._asr_gen, self._asr_t0
         if self._transcriber is None or self._t_gen != gen:
             cfg = self.cfg
-            self._transcriber = LocalAgreementTranscriber(backend.recognizer(self.speaks), ASR_RATE,
-                                                          step_s=cfg.asr_step_s, pause_s=cfg.pause_s)
+            silero = cfg.asr_silence == "silero" and not cfg.fake_models
+            self._transcriber = LocalAgreementTranscriber(
+                backend.recognizer(self.speaks), ASR_RATE, step_s=cfg.asr_step_s, pause_s=cfg.pause_s,
+                anchor_text=cfg.asr_anchor, edge_s=cfg.asr_edge_s, silence=silero_silence if silero else None,
+                agree=cfg.asr_agree, trim_min_s=cfg.asr_trim_min_s,
+                prompt_chars=cfg.asr_prompt_chars, idle_keep_s=cfg.asr_idle_keep_s)
             self._transcriber._buf_t0 = t0  # its sample 0 is this point of the stream
-            self._segmenter = ClauseSegmenter(cfg.pause_s, cfg.max_unit_s, cfg.min_unit_s, cfg.hard_max_unit_s)
+            self._segmenter = ClauseSegmenter(cfg.pause_s, cfg.max_unit_s, cfg.min_unit_s, cfg.hard_max_unit_s, self.speaks)
             self._t_gen = gen
         return gen
 
@@ -321,6 +325,9 @@ class SpeakerPipeline:
             self._enrol_chunks = []
         log.info("%s: voice %s (%.1f s of reference, version %d)", self.peer_id,
                  "enrolled" if final else "provisional", self.voice.duration, self.voice_version)
+        peer = self.hub.rooms.get(self.room, {}).get(self.peer_id)
+        if peer is not None:
+            peer.link.send_json(msg_voice(self.peer_id, final, self.voice.duration))
         waiting, self.waiting = self.waiting, []
         for stream, clause in waiting:
             if not stream.closed:

@@ -142,3 +142,17 @@ if __name__ == "__main__":
                 print("FAIL", name)
                 traceback.print_exc()
     sys.exit(1 if failed else 0)
+
+
+def test_keep_up_margin_delays_only_stream_bound_starts():
+    """The margin is added where the TTS stream decides the start (late clause), not where D does."""
+    long_text = "una frase bastante larga que no cabe en su sitio " * 2
+    starts = {}
+    for margin in (0.0, 0.25):
+        s = LiveDelayScheduler(3.0, max_speedup=1.3, min_gap_s=0.15, stream_rtf=0.9)
+        s.keep_up_margin_s = margin
+        late, _, _ = s.plan(_unit(0, 1.0, 2.5), long_text, [(5.0, 0.32)], None, False)
+        on_time, _, _ = s.plan(_unit(0, 1.0, 2.5, pause_after=1.0), "hola amigo mio", [(2.9, 0.32)], None, False)
+        starts[margin] = (late, on_time)
+    assert abs(starts[0.25][0] - starts[0.0][0] - 0.25) < 1e-9
+    assert starts[0.25][1] == starts[0.0][1] == 4.0

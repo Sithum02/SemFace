@@ -303,12 +303,12 @@ The sources are in `semface/code/bundle.py`. A 74 B packet at 25 fps therefore c
 - the 'Q' format is a 9 B header, then for each code its dt, flags and a body;
 - bodies after the first are delta-coded with Exp-Golomb, ~20 B instead of 64.
 - **'R' (default since 7 Dec 2026)** has the same 9 B header, with a table tag in place of the version byte, then one range-coded stream (`semface/code/static_coder.py`):
-  - the probabilities are **frozen tables** (`semface/code/tables/motion_r1.npz`, 5.6 KB), fitted on webcam codes by `tools/fit_motion_tables.py`;
+  - the probabilities are **frozen tables** fitted by `tools/fit_motion_tables.py`. Since 10 Dec 2026 two sets ship, and a receiver decodes a bundle with whichever its tag names: `motion_r2.npz` (tag 167, the default; 6.7 KB; 1.08 M codes from 342 public HDTF train clips, −9.4 % bits at N=3 on the 54 HDTF test clips) and `motion_r1.npz` (tag 88; 5.6 KB; 1,313 webcam codes; what clients before 10 Dec hold);
   - nothing adapts across messages, so every bundle still decodes on its own;
   - there are separate tables for intra pose, intra blend, pose deltas (first and second order) and blend deltas (by the previous value);
   - decoding gives the same packets, byte for byte, as 'Q';
   - a lone code is wrapped too: about 38 B instead of 74.
-- Peers announce `motion_formats` and `motion_tables` (the tag) in their hello. A sender re-codes 'R' as 'Q' for peers that did not announce 'R' with the same tables, such as older clients and the 4060 kit built before 7 Dec. `--bundle-format Q` turns 'R' off.
+- Peers announce `motion_formats`, `motion_tables_known` (every tag they decode, preferred first) and `motion_tables` (one tag, for clients before 10 Dec, which compare it with their own: newer clients announce the legacy tag 88 there, so an older peer still sends them 'R'). A sender codes with its default tables for peers that hold them, re-codes with tables both hold for the others (an older peer gets tag 88), and re-codes as 'Q' for peers without 'R' (the 4060 kit built before 7 Dec). `--bundle-format Q` turns 'R' off.
 
 The receiver plays bundles out at their capture cadence (`media.VideoPlayout`). Every code therefore arrives **(N−1) × 40 ms later at 25 fps**, and no frame is skipped. Single 'S' packets are still accepted, so `--bundle 1` matches older clients.
 
@@ -348,6 +348,7 @@ Measured between two headless clients on one laptop, 25 codes/s from `d11_512.y4
 | Q | 5 | 5.0 | 202 | 8.1 | 13.7 | 5.6 | **19.2** | 189 / 201 ms |
 | R | 5 | 5.0 | 142 | **5.7** | 11.3 | 5.5 | **16.8** | 183 / 189 ms |
 
+- **10 Dec, default tables tag 167 (public HDTF fit), N=3, same set-up** (`outputs/app_smoke/rtables_10dec/`): 86.4 B per message, **payload 5.75 kbps** against 6.33 with tag 88 (−9 %), on wire A→B 13.9 kbps, 0 lost, latency p50 110 ms.
 - 'R' cuts the payload by 29–39 %. The on-wire total falls by only 2–4 kbps, because the per-message headers and SACKs (~186 B) dominate.
 - Coding costs ~0.2 ms per 3-code bundle each way in pure Python, so latency does not change.
 - Offline, on held-out codes, 'R' needs 185 bits per code at N=3 against 323 for 'Q' (161 against 273 at N=5); `tools/fit_motion_tables.py` prints the table. Live d11 codes cost a little more than offline, because the app calibrates on one reference frame.
@@ -423,6 +424,18 @@ Relay voice channel (WebSocket, or WebRTC to the server). The format is defined 
 
 'M' is stamped on the translated audio's `t_ms`, the same axis as the 'V'
 packets it goes with.
+
+**Voice bitrate** (10 Dec). The uplink is Opus 24 kbps (`--opus-kbps`), except
+while the relay is learning your voice: it starts at 64 kbps
+(`--opus-enrol-kbps`, 0 = off) and drops to 24 kbps when the relay sends a JSON
+`{"type": "voice", "final": true}` notice, after the first ~15 s of speech, or
+after 60 s if it never does (an older relay). A new connection starts again at
+64. The relay clones your voice from that audio, and Opus costs the clone:
+ECAPA similarity to the real voice 0.485 uncoded, 0.448 from 24 kbps, 0.477
+from 64 kbps (60 FLEURS speakers, `train/audio/opus_bitrate.py clone`). The
+one-time cost is ~75 KB. For the relay's ASR, 16 kbps transcribes as well as
+24 (WER 5.84 vs 5.61 %, within noise on 60 clips), but direct listeners hear
+the difference (ECAPA to the original 0.939 vs 0.964), so 24 stays the default.
 
 ## Tests
 

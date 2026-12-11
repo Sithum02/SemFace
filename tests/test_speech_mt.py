@@ -136,3 +136,17 @@ def test_reference_conditioning_is_off_by_default_and_named_in_eval_runs():
 if __name__ == "__main__":
     import pytest
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def test_ct2_cache_dir_of_a_local_folder_is_unique_and_follows_its_weights(monkeypatch, tmp_path):
+    monkeypatch.setattr("huggingface_hub.constants.HF_HOME", str(tmp_path / "hf"))
+    a, b = tmp_path / "nllb600" / "best", tmp_path / "nllb13" / "best"
+    for d in (a, b):
+        d.mkdir(parents=True)
+        (d / "model.safetensors").write_bytes(b"x")
+    da, db = mt.ct2_model_dir(str(a), "int8"), mt.ct2_model_dir(str(b), "int8")
+    assert da.name.startswith("nllb600-best-") and da.name.endswith("-int8")
+    assert db.name.startswith("nllb13-best-") and da != db
+    (a / "model.safetensors").write_bytes(b"retrained, a different size")
+    assert mt.ct2_model_dir(str(a), "int8") != da          # retrained in place: converted again
+    assert mt.ct2_model_dir(str(a), "int8_float16") == mt.ct2_model_dir(str(a), "int8")

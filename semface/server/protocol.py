@@ -229,6 +229,12 @@ def msg_joined(room: str, peer: str, rtc: bool, delay_s: float, languages: list[
             "languages": languages}
 
 
+def msg_voice(speaker: str, final: bool, seconds: float) -> dict:
+    """To the speaker themself: the relay has their voice reference (provisional, or `final`). A client that sends
+    its first seconds at a higher Opus bitrate for the voice clone drops to its normal bitrate on `final`."""
+    return {"type": "voice", "speaker": speaker, "final": bool(final), "seconds": round(float(seconds), 2)}
+
+
 def msg_error(code: str, message: str) -> dict:
     return {"type": "error", "code": code, "message": message}
 

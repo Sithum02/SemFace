@@ -132,9 +132,16 @@ class OpusEncoder:
         self._enc = op.opus_encoder_create(SAMPLE_RATE, 1, application, ctypes.byref(err))
         if err.value != 0 or not self._enc:
             raise RuntimeError(f"Opus encoder creation failed ({err.value})")
-        op.opus_encoder_ctl(self._enc, getattr(op, "OPUS_SET_BITRATE_REQUEST", _SET_BITRATE),
-                            ctypes.c_int(int(bitrate_kbps * 1000)))
+        self.bitrate_kbps = 0.0
+        self.set_bitrate(bitrate_kbps)
         self._buf = (ctypes.c_ubyte * MAX_PACKET)()
+
+    def set_bitrate(self, kbps: float) -> None:
+        """Change the target bitrate between two frames (not from another thread while encoding)."""
+        op = self._op
+        op.opus_encoder_ctl(self._enc, getattr(op, "OPUS_SET_BITRATE_REQUEST", _SET_BITRATE),
+                            ctypes.c_int(int(kbps * 1000)))
+        self.bitrate_kbps = float(kbps)
 
     def encode(self, pcm: np.ndarray) -> bytes:
         pcm = np.asarray(pcm, dtype=np.float32).reshape(-1)

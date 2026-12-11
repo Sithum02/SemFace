@@ -38,6 +38,7 @@ import numpy as np
 
 from semface.code.semantic_code import FLAG_NO_FACE, SemanticCode
 
+from . import smoothing as _smooth
 from .convert import angles_from_matrix, categories_to_arkit, mirror_code, position_from_landmarks
 from .one_euro import OneEuroFilter
 
@@ -64,7 +65,8 @@ class TrackerConfig:
     # their beta is small; blend speeds reach ~10/s on blinks.
     angle_filter: tuple[float, float] = (1.0, 0.02)
     position_filter: tuple[float, float] = (1.0, 2.0)
-    blend_filter: tuple[float, float] = (3.0, 1.0)
+    blend_filter: tuple[float, float] = _smooth.OTHER     # eyes, brows, cheeks, nose
+    mouth_filter: tuple[float, float] = _smooth.MOUTH     # faster: speech is (smoothing.py says why)
     d_cutoff: float = 1.0
 
 
@@ -200,7 +202,7 @@ class MediaPipeTracker:
         mc = np.array([c.angle_filter[0]] * 3 + [c.position_filter[0]] * 3)
         bt = np.array([c.angle_filter[1]] * 3 + [c.position_filter[1]] * 3)
         self._pose_f = OneEuroFilter(mc, bt, c.d_cutoff)
-        self._blend_f = OneEuroFilter(c.blend_filter[0], c.blend_filter[1], c.d_cutoff)
+        self._blend_f = _smooth.blend_filter(c.mouth_filter, c.blend_filter, c.d_cutoff)
 
     def _next_ts(self, t_ms: int) -> int:
         """MediaPipe needs strictly increasing timestamps."""

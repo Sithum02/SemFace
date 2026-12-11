@@ -41,6 +41,10 @@ class TTSConfig:
     # e.g. Quadro RTX 6000/5000, T4: bf16 there is emulated and slow). Never "float16": Qwen3-TTS then
     # never emits its end code. See tts.resolve_dtype.
     dtype: str = "auto"
+    # Where "auto"/"float32" gives float32 on a CUDA GPU (Turing): run the 28-layer talker in float16 and keep
+    # the code predictor in float32 (fast_tts.use_float16_talker). Same quality, ~20 % faster: Qwen3-TTS-1.7B
+    # on a T4 goes from RTF 1.01 to 0.82 (paper/results/07_speech.md section 7.6). Fast path only.
+    float16_talker: bool = True
     # "icl": condition on the reference audio + its transcript (closest voice match).
     # "xvector": condition on the speaker embedding only (no reference accent carried over).
     mode: str = "icl"

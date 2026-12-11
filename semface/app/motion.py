@@ -47,7 +47,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from semface.code.channels import ARKIT_INDEX
+from semface.code.channels import ARKIT_INDEX, MOUTH_ARTICULATION, MOUTH_EMOTION
 from semface.code.semantic_code import SemanticCode
 
 from .expression import BLINK, GAZE, IdleMotion
@@ -89,6 +89,10 @@ _FREE = 1e9
 LIVE = Regime(_params(0.030, 0.030, 0.030, 0.030, 0.012, 0.015),
               _params(360.0, 2.0, 1.0, 10.0, 40.0, 25.0),
               _params(4000.0, 30.0, 15.0, 300.0, _FREE, 3000.0))
+# The mouth follows faster: speech moves it at 3-8 Hz, and a 30 ms spring takes ~18 % off a 5 Hz movement (11 Dec).
+_SPEECH = np.array([_I[k] for k in (*MOUTH_ARTICULATION, *MOUTH_EMOTION)]) + NP
+LIVE.t[_SPEECH], LIVE.v[_SPEECH], LIVE.a[_SPEECH] = 0.015, 20.0, 1200.0
+LIVE.omega = 2.0 / LIVE.t
 # Gliding back to the real face, or held: unhurried, easing in and out
 # (a 60 deg turn takes ~0.6 s, the speed rising and falling like a real one).
 GLIDE = Regime(_params(0.090, 0.090, 0.090, 0.070, 0.012, 0.040),

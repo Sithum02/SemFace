@@ -49,13 +49,15 @@ def _make_asr(config: ServerConfig):
 def _make_mt(config: ServerConfig):
     if config.fake_models:
         return backends.StubTranslator()
-    return backends.NllbBackend(config.mt_backend, config.mt_device, config.mt_beam)
+    return backends.NllbBackend(config.mt_backend, config.mt_device, config.mt_beam, config.mt_model,
+                                config.mt_compute_type)
 
 
 def _make_tts(config: ServerConfig, device: str) -> TTSState:
     if config.fake_models:
         return TTSState(backends.StubTTS(rtf=config.fake_rtf))
-    return TTSState(backends.QwenBackend(device, config.tts_dtype, config.tts_mode))
+    return TTSState(backends.QwenBackend(device, config.tts_dtype, config.tts_mode, config.tts_model,
+                                         float16_talker=config.tts_fp16_talker))
 
 
 def _warm_post() -> None:
@@ -78,9 +80,11 @@ class Engine:
         self.mt = Worker("mt", partial(_make_mt, config), None if fake else config.mt_device, start=False)
         self.tts = [Worker(f"tts{i}", partial(_make_tts, config, dev), None if fake else dev, start=False)
                     for i, dev in enumerate(config.tts_devices or ("cuda:0",))]
-        self.post = Worker("post", None, None if fake or config.mouth != "lam" else config.mouth_device, start=False)
-        self.mouth = MouthFactory(config.mouth, config.lam_dir, config.lam_weight, config.mouth_device,
-                                  config.lam_chunk_s)
+        # The fake models (tests, network checks without a GPU) keep the loudness mouth instead of loading a model.
+        mouth = "null" if fake and config.mouth in ("lam", "a2m") else config.mouth
+        self.mouth = MouthFactory(mouth, config.lam_dir, config.lam_weight, config.mouth_device, config.lam_chunk_s,
+                                  a2m_path=config.mouth_net)
+        self.post = Worker("post", None, config.mouth_device if self.mouth.needs_gpu else None, start=False)
         # Languages: any in semface.speech.languages can be heard (Whisper) and translated (NLLB);
         # only Qwen3-TTS's ten can be spoken.
         self.source_languages = set(LANGUAGES)
@@ -99,7 +103,7 @@ class Engine:
         engine.tts_streaming = bool(getattr(engine.tts[0].state.backend, "streaming", True))
         # The first librosa time-stretch costs ~4 s (imports, JIT): pay it now, not on the first clause.
         engine.post.submit(lambda _: _warm_post()).result(timeout)
-        if config.mouth == "lam":
+        if engine.mouth.needs_gpu:
             engine.post.submit(lambda _: engine.mouth.load()).result()
         if warm_up:
             jobs = [engine.asr.submit(lambda s: s.warm_up()), engine.mt.submit(lambda s: s.warm_up())]
@@ -107,11 +111,11 @@ class Engine:
             for job in jobs:
                 job.result(timeout)
         if config.fake_models:
-            log.info("engine ready: FAKE models (energy ASR, stub MT, tone TTS), mouth %s", config.mouth)
+            log.info("engine ready: FAKE models (energy ASR, stub MT, tone TTS), mouth %s", engine.mouth.kind)
         else:
             log.info("engine ready: asr %s on %s, mt %s on %s, tts on %s (%s), mouth %s", config.asr_model,
                      config.asr_device, config.mt_backend, config.mt_device, ",".join(config.tts_devices),
-                     config.tts_dtype, config.mouth)
+                     config.tts_dtype, engine.mouth.kind if not engine.mouth.failed else f"null ({engine.mouth.kind} failed)")
         return engine
 
     def can_translate(self, source: str, target: str | None) -> bool:

@@ -165,3 +165,68 @@ def _run_all() -> int:
 
 if __name__ == "__main__":
     sys.exit(_run_all())
+
+
+# ── enrolment bitrate: higher Opus rate until the relay has the voice ─────────
+
+class _FakeEncoder:
+    def __init__(self, kbps):
+        self.bitrate_kbps = float(kbps)
+        self.frames: list[float] = []      # the bitrate each frame was encoded at
+
+    def set_bitrate(self, kbps):
+        self.bitrate_kbps = float(kbps)
+
+    def encode(self, frame):
+        self.frames.append(self.bitrate_kbps)
+        return b"x"
+
+
+def _relay(monkeypatch, **kw):
+    import types
+    monkeypatch.setattr(R, "OpusEncoder", _FakeEncoder)
+    r = R.AudioRelay("ws://relay", "room", "me", on_voice=lambda *a: None, **kw)
+    r.loop = types.SimpleNamespace(call_soon_threadsafe=lambda *a: None)
+    r.peer_id = "me"
+    r.connected.set()
+    return r
+
+
+def _send(r, seconds):
+    r.send_mic(np.zeros(int(R.SAMPLE_RATE * seconds), np.float32), 0)
+
+
+def _notice(r, **ev):
+    import asyncio
+    import json
+    asyncio.run(r._on_text(json.dumps({"type": "voice", **ev})))
+
+
+def test_uplink_starts_at_the_enrolment_rate_and_drops_when_the_voice_is_final(monkeypatch):
+    r = _relay(monkeypatch, bitrate_kbps=24, enrol_kbps=64)
+    _send(r, 1.0)
+    _notice(r, speaker="me", final=False, seconds=3.0)        # provisional: keep going
+    _notice(r, speaker="someone-else", final=True, seconds=9.0)
+    _send(r, 1.0)
+    _notice(r, speaker="me", final=True, seconds=9.5)
+    _send(r, 1.0)
+    f = r._enc.frames
+    assert f[:100] == [64.0] * 100 and f[100:] == [24.0] * 50
+
+
+def test_without_a_notice_the_enrolment_rate_ends_after_its_limit_and_restarts_on_reconnect(monkeypatch):
+    r = _relay(monkeypatch, bitrate_kbps=16, enrol_kbps=64, enrol_max_s=2.0)
+    _send(r, 3.0)
+    assert r._enc.frames[:100] == [64.0] * 100 and set(r._enc.frames[101:]) == {16.0}
+    r._begin_enrolment()                       # a new connection to the relay
+    _send(r, 0.2)
+    assert r._enc.frames[-10:] == [64.0] * 10
+
+
+def test_enrolment_rate_off_or_not_higher_keeps_one_rate(monkeypatch):
+    for kw in ({"enrol_kbps": None}, {"enrol_kbps": 0}, {"enrol_kbps": 20}):
+        r = _relay(monkeypatch, bitrate_kbps=24, **kw)
+        _send(r, 1.0)
+        _notice(r, speaker="me", final=True, seconds=9.0)
+        _send(r, 0.2)
+        assert set(r._enc.frames) == {24.0}

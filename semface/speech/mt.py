@@ -8,6 +8,7 @@ the CPU by default, is for the live pipeline: there ASR, MT and TTS stay loaded 
 fit in 4 GB of VRAM if the translation model takes none of it.
 """
 
+import hashlib
 import os
 import shutil
 from pathlib import Path
@@ -164,11 +165,28 @@ _NLLB_TOKENIZER_FILES = ["sentencepiece.bpe.model", "tokenizer.json", "tokenizer
 
 def ct2_model_dir(model_name: str, compute_type: str) -> Path:
     """Where the CTranslate2 copy of `model_name` is cached: `<HF_HOME>/ctranslate2/<name>-<weight type>`,
-    e.g. `D:/FYP/hf_cache/ctranslate2/nllb-200-distilled-600M-int8`."""
+    e.g. `D:/FYP/hf_cache/ctranslate2/nllb-200-distilled-600M-int8`.
+
+    A local folder (a fine-tuned model, often named `best` or `last`) is named after its parent and
+    itself plus a fingerprint of its absolute path and weight files, so two `best` folders, or a folder
+    retrained in place, never share a stale conversion: `nllb600-best-1a2b3c4d-int8`.
+    """
     from huggingface_hub.constants import HF_HOME
 
-    name = model_name.rstrip("/\\").replace("\\", "/").split("/")[-1]
+    parts = model_name.rstrip("/\\").replace("\\", "/").split("/")
+    name = parts[-1]
+    if os.path.isdir(model_name):
+        name = f"{parts[-2]}-{name}-{_folder_fingerprint(Path(model_name))}" if len(parts) > 1 else             f"{name}-{_folder_fingerprint(Path(model_name))}"
     return Path(HF_HOME) / "ctranslate2" / f"{name}-{_ct2_quantization(compute_type)}"
+
+
+def _folder_fingerprint(folder: Path) -> str:
+    h = hashlib.sha1(str(folder.resolve()).encode())
+    for f in sorted(folder.glob("*")):
+        if f.is_file() and f.suffix in (".safetensors", ".bin", ".json"):
+            st = f.stat()
+            h.update(f"{f.name}:{st.st_size}:{st.st_mtime_ns}".encode())
+    return h.hexdigest()[:8]
 
 
 def ensure_ct2_model(model_name: str, compute_type: str = "int8") -> Path:

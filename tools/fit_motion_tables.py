@@ -1,16 +1,20 @@
 """Fit the frozen probability tables of the 'R' motion bundles and report
 bits per code, 'Q' against 'R', on held-out codes.
 
-    python tools/fit_motion_tables.py                       # fit + report, writes the tables
+    python tools/fit_motion_tables.py                       # fit + report, writes outputs/rtables/motion_fit.npz
     python tools/fit_motion_tables.py --no-write            # report only (tables from the fit)
-    python tools/fit_motion_tables.py --eval-only           # report with the shipped tables
+    python tools/fit_motion_tables.py --eval-only           # report with the default shipped tables
+    python tools/fit_motion_tables.py --eval-only --tables semface/code/tables/motion_r1.npz   # or other tables
 
 Training data: outputs/codes/*.npz (tools/extract_code.py output), each
 neutral-calibrated as the app does (semface/code/calibration.py), turned into
 'S' packets with the app's flag rules, and cut at 70 %: the first part
 trains, the rest is held out. Extra held-out clips (other people) can be
 added with --test (default: the outputs/data_smoke/clips/*/codes.npz there are).
-Only the fitted tables are written (semface/code/tables/motion_r1.npz).
+Only the fitted tables are written (--out, by default outputs/rtables/motion_fit.npz, never the shipped
+files). To ship a fit, copy it to semface/code/tables/motion_rN.npz (a new N: every motion_r*.npz there is
+decoded by tag) and point static_coder.DEFAULT_TABLES at it. The default tables, motion_r2.npz, are fitted
+on the 342 public HDTF train clips (server ~/semface_data/hdtf/rtables_run.sh, 10 Dec).
 
 The counts come from the encoder's own code path (bundle.count_bundle_r) over
 bundles of 3 at every phase, so each training frame is seen once as an intra
@@ -106,7 +110,7 @@ def main() -> int:
     ap.add_argument("--split", type=float, default=0.7)
     ap.add_argument("--beta", type=float, default=30.0)
     ap.add_argument("--beta-ctx", type=float, default=10.0)
-    ap.add_argument("--out", default=str(sc.DEFAULT_TABLES))
+    ap.add_argument("--out", default=str(ROOT / "outputs" / "rtables" / "motion_fit.npz"))
     ap.add_argument("--no-write", action="store_true")
     ap.add_argument("--eval-only", action="store_true", help="use the shipped tables, fit nothing")
     ap.add_argument("--tables", default=None, help="--eval-only: evaluate these tables instead of the shipped ones")
