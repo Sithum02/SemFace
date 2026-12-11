@@ -10,7 +10,8 @@ watches.
 Everything else is the real app (ConferenceApp: signaling, aiortc, the
 capture, render and bundling paths); only the Qt call window is swapped for
 a loop that prints stats, saves every Nth rendered frame and leaves after
---duration seconds.
+--duration seconds. A call with a window is measured too, quietly, if it has
+--stats-json (HeadlessRunner.watch).
 
 What it measures, per peer, over a window that opens --warmup seconds after
 the peer's avatar is ready (so the reference transfer and model warm-up stay
@@ -119,6 +120,7 @@ class HeadlessRunner:
         self.saver = FrameSaver(args.frames_out, args.save_every) if args.frames_out else None
         self._started = time.perf_counter()
         self._prev: dict[str, Snapshot] = {}
+        self._quiet = False
         self._lock = threading.Lock()
         app.frame_hook = self._on_frame
         if self.saver is not None:
@@ -177,12 +179,15 @@ class HeadlessRunner:
             if w.start is None and w.ready_at is not None and now - w.ready_at >= self.args.warmup:
                 with self._lock:
                     w.start = snap
-                print(f"[{remote.name}] measurement window open")
+                if not self._quiet:
+                    print(f"[{remote.name}] measurement window open")
             if w.start is not None:
+                if w.last is not None and snap.rx_codes < w.last.rx_codes:
+                    w.start = snap                      # they reconnected, and the counters began again
                 w.last = snap
             prev = self._prev.get(remote.name)
             self._prev[remote.name] = snap
-            if prev is not None:
+            if prev is not None and not self._quiet:
                 print(f"[{remote.name}] " + _format(rates(prev, snap), remote))
         if self.app.self_preview and self.app.self_codec is not None:
             with self._lock:
@@ -214,6 +219,28 @@ class HeadlessRunner:
             self.saver.drain()
         summary = self.summary()
         print(json.dumps(summary, indent=2))
+        self._write(summary)
+
+    def watch(self):
+        """Measure a call that has a window, on a thread of its own. Returns what to call when the call has ended."""
+        self._quiet, ended = True, threading.Event()
+
+        def loop():
+            while not ended.wait(self.args.stats_every):
+                try:
+                    self._tick()
+                except Exception:                       # someone left in the middle of it
+                    log.debug("stats", exc_info=True)
+
+        def finish():
+            ended.set()
+            if any(w.last is not None for name, w in self.windows.items() if name != "self"):
+                self._write(self.summary())
+
+        threading.Thread(target=loop, daemon=True).start()
+        return finish
+
+    def _write(self, summary: dict) -> None:
         if self.args.stats_json:
             os.makedirs(os.path.dirname(os.path.abspath(self.args.stats_json)), exist_ok=True)
             with open(self.args.stats_json, "w", encoding="utf-8") as f:
@@ -223,6 +250,9 @@ class HeadlessRunner:
     def summary(self) -> dict:
         a = self.args
         out = {"name": a.name, "room": a.room, "renderer": a.renderer,
+               "minutes": round((time.perf_counter() - self._started) / 60, 1),
+               "speaks": a.speaks if self.app.relay is not None else None,
+               "hears": a.hear if self.app.relay is not None else None,
                "fp16": a.fp16 if a.renderer == "gagavatar" else None,
                "bundle": a.bundle, "bundle_format": self.app.bundler.fmt,
                "bundle_delta": not a.no_bundle_delta,

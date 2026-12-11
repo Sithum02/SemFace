@@ -13,6 +13,8 @@ weights/*
 !weights/arkit_to_flame/
 weights/arkit_to_flame/*
 !weights/arkit_to_flame/gagavatar_synth.npz
+# the sender's lip correction (80 KB): keep it
+!weights/lip_refine.npz
 # the relay's audio->mouth head (8.7 MB; trained on public HDTF; the encoder comes from the Hub): keep it
 !weights/mouth/
 weights/mouth/*

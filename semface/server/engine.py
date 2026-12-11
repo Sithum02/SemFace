@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import logging
-import zlib
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
@@ -80,6 +79,7 @@ class Engine:
         self.mt = Worker("mt", partial(_make_mt, config), None if fake else config.mt_device, start=False)
         self.tts = [Worker(f"tts{i}", partial(_make_tts, config, dev), None if fake else dev, start=False)
                     for i, dev in enumerate(config.tts_devices or ("cuda:0",))]
+        self._tts_of: dict[str, Worker] = {}  # stream key -> its worker (event loop only)
         # The fake models (tests, network checks without a GPU) keep the loudness mouth instead of loading a model.
         mouth = "null" if fake and config.mouth in ("lam", "a2m") else config.mouth
         self.mouth = MouthFactory(mouth, config.lam_dir, config.lam_weight, config.mouth_device, config.lam_chunk_s,
@@ -122,8 +122,15 @@ class Engine:
         return bool(target) and source != target and source in self.source_languages and target in self.target_languages
 
     def tts_worker_for(self, key: str) -> Worker:
-        """The same worker for the same stream, so its clauses are synthesized in order."""
-        return self.tts[zlib.crc32(key.encode()) % len(self.tts)]
+        """The same worker for the same stream, so its clauses are synthesized in order; a new stream goes to the worker
+        with the fewest, so the two directions of a call do not wait for each other where there are two."""
+        worker = self._tts_of.get(key)
+        if worker is None:
+            worker = self._tts_of[key] = min(self.tts, key=lambda w: sum(v is w for v in self._tts_of.values()))
+        return worker
+
+    def release_tts(self, key: str) -> None:
+        self._tts_of.pop(key, None)
 
     def status(self) -> dict:
         return {w.name: {"backlog": w.backlog, "jobs": w.jobs_done, "busy_s": round(w.busy_s, 1)}

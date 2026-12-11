@@ -27,6 +27,7 @@ MAX_NEUTRAL = 0.8             # never treat more than this as "rest" (keeps a us
 @dataclass
 class NeutralCalibration:
     neutral: np.ndarray                         # (52,) in ARKit order, 0..MAX_NEUTRAL
+    lips: np.ndarray | None = None              # (21, 2) the resting lip points (lip_refine.py); stays with the sender
 
     def __post_init__(self) -> None:
         n = np.asarray(self.neutral, np.float32).reshape(52)
@@ -39,13 +40,14 @@ class NeutralCalibration:
         return cls(np.zeros(52, np.float32))
 
     @classmethod
-    def from_frames(cls, blend: np.ndarray) -> "NeutralCalibration":
+    def from_frames(cls, blend: np.ndarray, lips=None) -> "NeutralCalibration":
         """Median of resting frames (T, 52), e.g. the most neutral frames of
-        the enrolment window (see neutral_frames)."""
+        the enrolment window (see neutral_frames); `lips`: their lip points, if known."""
         blend = np.asarray(blend, np.float32).reshape(-1, 52)
         if len(blend) == 0:
             return cls.identity()
-        return cls(np.median(blend, axis=0))
+        known = [p for p in (lips if lips is not None else ()) if p is not None]
+        return cls(np.median(blend, axis=0), np.median(np.stack(known), axis=0) if known else None)
 
     # ── apply ────────────────────────────────────────────────────────────────
 

@@ -1,7 +1,7 @@
 """Paper benchmark: SemFace against conventional codecs on HDTF test people (self-reenactment).
 
 Each test person is driven by their own video. The sender's codes are the MediaPipe codes that
-train/data/prepare.py tracked on the source clip (One-Euro smoothed, as the live tracker). The
+train/data/prepare.py tracked on the source clip (smoothed as the live tracker does, semface/tracker/smoothing.py). The
 sender enrols on the clip's first seconds (reference frame + neutral calibration, tools/demo_video.py)
 and sends every code through the real packet format; the receiver rebuilds the face from that one
 frame. The ground truth is the clip itself: the same 250-frame crops that baselines.run_all encodes
@@ -14,6 +14,8 @@ face-aligned crops, against the ground-truth frame:
   * expression and pose: MediaPipe on both. AED = mean |difference| of the 52 blendshapes,
     APD = mean |difference| of yaw/pitch/roll in degrees, plus demo_video.fidelity's per-channel
     correlation over the clip;
+  * lips: the 40 lip points in a face frame fixed by the eyes and nose (train/map/real_eval.py), around the clip's mean:
+    correlation and mean error (in eye distances), and the correlation of the mouth's opening;
   * appearance: both frames warped to one 256x256 face crop by their own five points, then masked
     to the ground truth's face oval (the background and hair differ by design). Masked PSNR and SSIM,
     and LPIPS-Alex and DISTS on the masked crops when their torchvision weights are on disk;
@@ -24,11 +26,10 @@ face-aligned crops, against the ground-truth frame:
     python tools/paper_rd.py semface --tag v5                       # shared student (weights/refiner/student_base.pt)
     python tools/paper_rd.py semface --tag teacher --refiner teacher
     python tools/paper_rd.py semface --tag v5_b6 --blend-bits 6     # a lower-rate SemFace point
-    python tools/paper_rd.py rate --tables outputs/rtables/motion_hdtf.npz   # recount the rate with public-data tables
-    python tools/paper_rd.py score [--every 5] [--workers 6]        # all codec points and SemFace tags
+    python tools/paper_rd.py score [--every 5] [--shard 0/4]        # all codec points and SemFace tags (that part of the clips)
     python tools/paper_rd.py table                                  # summary table (markdown)
 
-Results: <out>/scores.jsonl (one row per method point and clip; resumable), <out>/table.md.
+Results: <out>/scores*.jsonl (one row per method point and clip; resumable), <out>/table.md.
 """
 from __future__ import annotations
 
@@ -93,9 +94,23 @@ def semface(args) -> None:
         t0 = time.time()
         seq, n = c["seq"], c["frames"]
         a = load_npz(SRC / seq / "codes.npz")
-        a = CodeArrays(a.t_ms[:n], a.pose[:n], a.blend[:n], a.flags[:n], a.fps)
+        pose, blend = a.pose, a.blend
+        if not args.old_smoothing:          # the clips were tracked before 11 Dec, with a smoothing that blurred speech
+            from semface.tracker.smoothing import smooth_blend, smooth_pose
+            with np.load(SRC / seq / "codes.npz", allow_pickle=True) as z:
+                pose, blend = smooth_pose(z["raw_pose"], a.t_ms, a.face), smooth_blend(z["raw_blend"], a.t_ms, a.face)
+        a = CodeArrays(a.t_ms[:n], pose[:n], blend[:n], a.flags[:n], a.fps)
         best, calib = enrol(a)
-        sent = CodeArrays(a.t_ms, a.pose, np.where(a.face[:, None], calib.apply(a.blend), a.blend), a.flags, a.fps)
+        blend = calib.apply(a.blend)
+        if not args.no_lips:               # the sender's lip correction (semface/code/lip_refine.py), as in a live call
+            from semface.code.calibration import neutral_frames
+            from semface.code.lip_refine import LipRefiner, lip_offsets
+            from tools.demo_video import enrolment_window
+            with np.load(SRC / seq / "codes.npz", allow_pickle=True) as z:
+                off = lip_offsets(z["landmarks"][:n], z["raw_pose"][:n], a.t_ms, a.face,
+                                  neutral_frames(a.pose, a.blend, enrolment_window(a)), *z["src_size"])
+            blend = LipRefiner.load(args.lips)(blend, off)
+        sent = CodeArrays(a.t_ms, a.pose, np.where(a.face[:, None], blend, a.blend), a.flags, a.fps)
         rep = rate_report(sent, blend_bits=args.blend_bits)
         packets = [encode(code, i, blend_bits=args.blend_bits) for i, code in enumerate(sent.codes())]
         received = [decode(p)[1] for p in packets]
@@ -183,7 +198,9 @@ class Scorer:
             if kt is None:
                 csim.append(0.0)        # the face is gone: identity lost
                 continue
-            e = self.arc.embed(gt[i], gtt["kps"][j])
+            e = gtt.setdefault("ids", {}).get(j)
+            if e is None:
+                e = gtt["ids"][j] = self.arc.embed(gt[i], gtt["kps"][j])
             csim.append(float(e @ self.arc.embed(test[i], kt)))
             g, Mg = aligned(gt[i], gtt["kps"][j])
             t, _ = aligned(test[i], kt)
@@ -201,6 +218,12 @@ class Scorer:
             corr = [v["corr"] for k, v in fid.items() if k not in ("yaw", "pitch", "roll")]
             r["expr_corr"] = round(float(np.mean(corr)), 4) if corr else None
             r["pose_corr"] = round(float(np.mean([fid[k]["corr"] for k in ("yaw", "pitch", "roll") if k in fid])), 4)
+            from train.map.real_eval import LIPS, corr as pearson, face_frame, lip_features
+            fa, fb = (np.array([face_frame(q, 1, 1) for q in x["lms"][found]]) for x in (gtt, tt))
+            a, b = fa[:, LIPS] - fa[:, LIPS].mean(0), fb[:, LIPS] - fb[:, LIPS].mean(0)
+            r["lip_corr"] = round(pearson(a.ravel(), b.ravel()), 4)
+            r["lip_err"] = round(float(np.linalg.norm(a - b, axis=-1).mean()), 5)
+            r["open_corr"] = round(pearson(*(np.array([lip_features(q)[0] for q in f]) for f in (fa, fb))), 4)
         if a_gt:
             G, T, Mk = np.stack(a_gt), np.stack(a_te), np.stack(masks)
             mse = [((g.astype(np.float64) - t) ** 2)[m].mean() for g, t, m in zip(G, T, Mk)]
@@ -214,16 +237,24 @@ class Scorer:
         return r
 
 
+def read_scores(out: Path) -> list[dict]:
+    rows = []
+    for p in [out / "scores.jsonl"] + sorted(out.glob("scores_[0-9]*.jsonl")):
+        for line in open(p, encoding="utf-8") if p.is_file() else ():
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:      # another shard may be writing this line right now
+                pass
+    return rows
+
+
 def score(args) -> None:
     from baselines.common import find_ffmpeg, yuv420_to_rgb
     from baselines.metrics import decode_record
     out = Path(args.out)
-    rows_path = out / "scores.jsonl"
-    done = set()
-    if rows_path.is_file():
-        for line in open(rows_path, encoding="utf-8"):
-            d = json.loads(line)
-            done.add((d["method"], d["point"], d["seq"]))
+    shard, shards = (int(x) for x in args.shard.split("/"))
+    rows_path = out / ("scores.jsonl" if shards == 1 else f"scores_{shard}.jsonl")
+    done = {(d["method"], d["point"], d["seq"]) for d in read_scores(out)}
     by_seq = {c["seq"]: c for c in clips(out, 512)}
     by_seq256 = {c["seq"]: c for c in clips(out, 256)}
     encs = []
@@ -234,6 +265,11 @@ def score(args) -> None:
             except json.JSONDecodeError:      # the codec sweep may be writing this line right now
                 pass
     encs = [e for e in encs if e.get("status", "ok") == "ok" and e.get("bitstream")]
+    if args.max_kbps:                       # whole operating points, by their mean rate over the clips
+        rates: dict = {}
+        for e in encs:
+            rates.setdefault((e["codec"], e["size"], e["q"]), []).append(e["kbps"])
+        encs = [e for e in encs if np.mean(rates[e["codec"], e["size"], e["q"]]) <= args.max_kbps]
     tags = sorted(p.name for p in (out / "semface").iterdir()) if (out / "semface").is_dir() else []
     ffmpeg = find_ffmpeg(os.environ.get("FFMPEG"))
     scorer = Scorer(args.device)
@@ -242,7 +278,7 @@ def score(args) -> None:
     gt_cache = out / "gt_track"
     gt_cache.mkdir(exist_ok=True)
     f = open(rows_path, "a", encoding="utf-8")
-    for seq in sorted(by_seq)[:args.limit or None]:
+    for seq in sorted(by_seq)[:args.limit or None][shard::shards]:
         for size, clip in ((512, by_seq[seq]), (256, by_seq256.get(seq))):
             if clip is None:
                 continue
@@ -267,14 +303,13 @@ def score(args) -> None:
                 if kind == "semface":
                     meta = json.loads((out / "semface" / j / f"{seq}.json").read_text())
                     test = np.load(out / "semface" / j / f"{seq}.npy", mmap_mode="r")
-                    tr = dict(np.load(out / "semface" / j / f"{seq}_track.npz"))
-                    tt = {k: tr[k][idx] for k in ("pose", "blend", "face", "kps")}
+                    tt = track(test, idx, landmarks=True)
                     r = scorer.score(gt, gtt, test, tt, idx, aligned_px=False)
                     row = {"method": f"semface/{j}", "point": "-", "seq": seq, "size": 512, **meta["rate"],
                            "kbps": meta["rate"]["kbps_payload"], **r}
                 else:
                     test = yuv420_to_rgb(decode_record(ffmpeg, out / "codecs" / "run", j, clip))
-                    tt = track(test, idx)
+                    tt = track(test, idx, landmarks=True)
                     r = scorer.score(gt, gtt, test, tt, idx, aligned_px=True)
                     row = {"method": f"{j['codec']}_{size}", "point": str(j["q"]), "seq": seq, "size": size,
                            "kbps": j["kbps"], "kbps_file": j.get("kbps_file"), **r}
@@ -288,8 +323,8 @@ def score(args) -> None:
 def table(args) -> None:
     """Mean over clips per method point; markdown, sorted by method then rate."""
     from collections import defaultdict
-    rows = [json.loads(l) for l in open(Path(args.out) / "scores.jsonl", encoding="utf-8")]
-    keys = ["kbps", "csim", "aed", "apd", "expr_corr", "psnr_face", "ssim_face", "lpips_face", "dists_face", "face_found"]
+    rows = read_scores(Path(args.out))
+    keys = ["kbps", "csim", "aed", "apd", "expr_corr", "lip_corr", "lip_err", "open_corr", "psnr_face", "ssim_face", "lpips_face", "dists_face", "face_found"]
     g = defaultdict(list)
     for r in rows:
         g[(r["method"], r["point"])].append(r)
@@ -307,58 +342,29 @@ def table(args) -> None:
     print(txt)
 
 
-def rate(args) -> None:
-    """Recount the motion rate of every rendered SemFace clip with other 'R' tables (--tables), in place.
-
-    'R' coding is lossless, so the decoded codes and the renders do not depend on the tables: only the
-    byte counts change. The first recount keeps the original counts under rate['first_tables']."""
-    from semface.code import encode
-    from semface.code import static_coder as sc
-    from semface.code.bundle import SACK_WIRE_BYTES, datachannel_wire_bytes, encode_bundle_r
-    from semface.code.sequence import CodeArrays, load_npz
-    from tools.demo_video import enrol
-    tables = sc.load_tables(args.tables)
-    files = sorted((Path(args.out) / "semface").glob("*/*.json"))
-    for js in files:
-        meta = json.loads(js.read_text())
-        r = meta["rate"]
-        n, bb, nb = r["frames"], r["blend_bits"], r["bundle"]
-        a = load_npz(SRC / meta["seq"] / "codes.npz")
-        a = CodeArrays(a.t_ms[:n], a.pose[:n], a.blend[:n], a.flags[:n], a.fps)
-        _, calib = enrol(a)
-        sent = CodeArrays(a.t_ms, a.pose, np.where(a.face[:, None], calib.apply(a.blend), a.blend), a.flags, a.fps)
-        packets = [encode(code, i, blend_bits=bb) for i, code in enumerate(sent.codes())]
-        msgs = [encode_bundle_r(packets[i:i + nb], tables) for i in range(0, len(packets), nb)]
-        dur = n / r["fps"]
-        r.setdefault("first_tables", {k: r.get(k) for k in ("tables_tag", "kbps_payload", "kbps_wire", "kbps_total")})
-        r["kbps_payload"] = round(8 * sum(map(len, msgs)) / dur / 1000, 4)
-        r["kbps_wire"] = round(8 * sum(datachannel_wire_bytes(len(m)) + SACK_WIRE_BYTES for m in msgs) / dur / 1000, 4)
-        r["kbps_total"] = round(r["kbps_payload"] + 8 * (r["reference_bytes"] + r["neutral_bytes"]) / dur / 1000, 4)
-        r["tables_tag"] = tables.tag
-        js.write_text(json.dumps(meta, indent=1))
-        print(f"{js.parent.name}/{meta['seq']}: {r['first_tables']['kbps_payload']} -> {r['kbps_payload']} kbps "
-              f"(tables {tables.tag})", flush=True)
-    print(f"recounted {len(files)} clips with tables tag {tables.tag}")
-
-
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("step", choices=("semface", "score", "table", "rate"))
+    ap.add_argument("step", choices=("semface", "score", "table"))
     ap.add_argument("--out", default=str(OUT))
     ap.add_argument("--tag", default="v5")
     ap.add_argument("--refiner", default=str(ROOT / "weights" / "refiner" / "student_base.pt"),
                     help="student checkpoint, or 'teacher' for GAGAvatar's own refiner")
     ap.add_argument("--map", default=None, help="ARKit->FLAME map (default: the app's)")
+    ap.add_argument("--old-smoothing", action="store_true", help="the sender's smoothing before 11 Dec (ablation)")
+    ap.add_argument("--no-lips", action="store_true", help="without the sender's lip correction (ablation)")
+    ap.add_argument("--lips", default=str(ROOT / "weights" / "lip_refine.npz"), help="the lip correction's weights")
     ap.add_argument("--blend-bits", type=int, default=8)
     ap.add_argument("--bundle", type=int, default=3)
     ap.add_argument("--tables", default=None,
                     help="'R' tables for the rate (default: the app's semface/code/tables/motion_r1.npz); the paper "
                          "uses outputs/rtables/motion_hdtf.npz, fitted on the 342 public HDTF train clips")
     ap.add_argument("--every", type=int, default=5, help="score every k-th frame")
+    ap.add_argument("--max-kbps", type=float, default=0, help="score only codec points up to this mean rate (0: all)")
+    ap.add_argument("--shard", default="0/1", metavar="I/N", help="score only every N-th clip, from the I-th")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--limit", type=int, default=0, help="only the first N clips (smoke test)")
     args = ap.parse_args(argv)
-    {"semface": semface, "score": score, "table": table, "rate": rate}[args.step](args)
+    {"semface": semface, "score": score, "table": table}[args.step](args)
     return 0
 
 

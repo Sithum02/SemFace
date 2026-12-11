@@ -3,7 +3,8 @@
 #   powershell -ExecutionPolicy Bypass -File tools\call_host.ps1 -Audio              # + plain audio, local relay (no translation)
 #   powershell -ExecutionPolicy Bypass -File tools\call_host.ps1 -Relay -Hear es     # + TRANSLATED audio via the GPU server
 #   ... -Lobby      open the lobby first (name, room, avatar), then the green room ('Join now')
-#   ... -Measure 120   run 120 s without a window and write fps/latency/kbps to outputs\call_stats\ (paper)
+#   ... -Measure 120   run 120 s without a window
+# Every call writes its fps, latency and kbps to outputs\call_stats\ when you leave it.
 # -Relay opens an SSH tunnel (ssh fyp-gpu) on 0.0.0.0:8770, so the guest reaches the server relay through
 # this laptop and the key never leaves it. It also starts the relay on the server (tools/relay_call.sh, about a minute)
 # and stops it when you leave the call; our training jobs there pause meanwhile.
@@ -36,13 +37,14 @@ Write-Host "On the 4060 laptop, in its SemFace folder, run:  $guest" -Foreground
 if ($Relay) { Write-Host "  (add -Hear <lang> there for the language the guest wants to hear, e.g. -Hear en)" -ForegroundColor Green }
 Write-Host ""
 
-Start-Process powershell -WorkingDirectory $repo -ArgumentList "-NoExit", "-Command", "& '$py' -m semface.app.signaling"
+$signaling = Start-Process powershell -PassThru -WorkingDirectory $repo -ArgumentList "-NoExit", "-Command", "& '$py' -m semface.app.signaling"
 if ($Relay) {
   Write-Host "Starting the translation relay on the GPU server (about a minute) ..." -ForegroundColor Green
   ssh fyp-gpu "bash ~/semface/tools/relay_call.sh start"
   if ($LASTEXITCODE -ne 0) { throw "The relay did not start. Try again, or call without -Relay." }
   # tunnel to the GPU server's relay, open to the hotspot so the guest can use it too
-  Start-Process powershell -ArgumentList "-NoExit", "-Command", "Write-Host 'SSH tunnel to the relay (keep open)'; ssh -N -L 0.0.0.0:8770:localhost:8770 fyp-gpu"
+  # (a Wi-Fi blink ends ssh, so it is started again: without that, nobody is heard for the rest of the call)
+  $tunnel = Start-Process powershell -PassThru -ArgumentList "-NoExit", "-Command", "Write-Host 'SSH tunnel to the relay (keep open)'; while (1) { ssh -N -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o ExitOnForwardFailure=yes -L 0.0.0.0:8770:localhost:8770 fyp-gpu; Write-Host 'tunnel closed, starting it again'; Start-Sleep 2 }"
 } elseif ($Audio) {
   # the local relay's audio path needs librosa (not in the app's requirements)
   & $py -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('librosa') else 1)"
@@ -68,11 +70,17 @@ if ((-not $NoPersonal) -and (Test-Path "$personal\avatar.pt") -and (Test-Path "$
   $a += @("--avatar", "$personal\avatar.pt", "--my-refiner", "$personal\refiner.pt")
   Write-Host "personal refiner: $personal (you appear as its photo; -NoPersonal to turn off)"
 }
-if ($Measure -gt 0) {   # paper gap 7: no window; fps, capture-to-drawn latency (clock offset from pings) and kbps to JSON
-  $stats = Join-Path $repo ("outputs\call_stats\" + $Name + "_" + (Get-Date -Format "yyyyMMdd_HHmmss") + ".json")
-  $a += @("--headless", "--duration", "$Measure", "--stats-json", $stats)
+# fps, capture-to-drawn latency (clock offset from pings) and kbps, written when the call ends
+$stats = Join-Path $repo ("outputs\call_stats\" + $Name + "_" + (Get-Date -Format "yyyyMMdd_HHmmss") + ".json")
+$a += @("--stats-json", $stats)
+if ($Measure -gt 0) {
+  $a += @("--headless", "--duration", "$Measure")
   Write-Host "measuring for $Measure s without a window; summary -> $stats"
 }
 try { & $py @a } finally {
+  if (Test-Path $stats) { Write-Host "call statistics: $stats" }
   if ($Relay) { ssh fyp-gpu "bash ~/semface/tools/relay_call.sh stop" }
+  foreach ($w in @($tunnel, $signaling)) {              # the windows this script opened, and what runs in them
+    if ($w -and -not $w.HasExited) { taskkill /PID $w.Id /T /F | Out-Null }
+  }
 }

@@ -33,7 +33,8 @@ import numpy as np
 
 from semface.code.bundle import BUNDLE_MAGIC, RBUNDLE_MAGIC, split_message
 from semface.code.calibration import NeutralCalibration
-from semface.code.channels import MOUTH_ARTICULATION, MOUTH_ARTICULATION_IDX
+from semface.code.channels import MOUTH_ARTICULATION, MOUTH_ARTICULATION_IDX, MOUTH_EMOTION_IDX
+from semface.code.lip_refine import LipRefiner
 from semface.code.semantic_code import FLAG_KEYFRAME, FLAG_NO_FACE, SemanticCode
 
 from . import _fallbacks
@@ -139,7 +140,7 @@ def calibration_from_images(frames: list, tracker_name: str = "mediapipe") -> Op
     if code is None or code.no_face:
         log.warning("no face in the neutral reference frame; sending uncalibrated expression")
         return None
-    return NeutralCalibration.from_frames(code.blend[None])
+    return NeutralCalibration.from_frames(code.blend[None], [tracker.last_lips])
 
 
 def _run_tracker(tracker, rgb: np.ndarray, t_ms: int) -> Optional[SemanticCode]:
@@ -149,6 +150,9 @@ def _run_tracker(tracker, rgb: np.ndarray, t_ms: int) -> Optional[SemanticCode]:
 
 # ── sender ───────────────────────────────────────────────────────────────────
 
+_MOUTH_IDX = [*MOUTH_ARTICULATION_IDX, *MOUTH_EMOTION_IDX]
+
+
 class SenderCodec:
     """Camera frame -> motion packet. Holds the sequence number and decides
     the flags: a keyframe on the first packet, after the face comes back, and
@@ -157,12 +161,17 @@ class SenderCodec:
     nothing in between."""
 
     def __init__(self, tracker, *, encode: Optional[Callable] = None,
-                 no_face_repeat_ms: int = 1000, calibration: Optional[NeutralCalibration] = None):
+                 no_face_repeat_ms: int = 1000, calibration: Optional[NeutralCalibration] = None,
+                 lip_refiner: Optional[LipRefiner] = None):
         self.tracker = tracker
         self._encode = encode or encode_packet
         self.no_face_repeat_ms = no_face_repeat_ms
         # Expression is sent relative to your neutral face (semface/code/calibration.py).
         self.calibration = calibration
+        # The mouth values are corrected so that the drawn lips go where yours are (semface/code/lip_refine.py).
+        self.lip_refiner = lip_refiner
+        self.last_lips: Optional[np.ndarray] = None   # this frame's lip points, if the tracker gives them
+        self._lip_rest = self._lip_rest_of = None
         # Expressiveness and eye contact (expression.ExpressionShaper), after calibration.
         self.shaper: Optional[Callable] = None
         self.seq = 0
@@ -188,6 +197,7 @@ class SenderCodec:
         rgb = np.ascontiguousarray(frame[..., 2::-1]) if bgr else frame
         with self.lock:
             code = _run_tracker(self.tracker, rgb, t_ms)
+            self.last_lips = getattr(self.tracker, "last_lips", None)
         return self.encode_code(code, t_ms)
 
     def encode_code(self, code: Optional[SemanticCode], t_ms: int) -> Optional[bytes]:
@@ -198,6 +208,8 @@ class SenderCodec:
         self.last_raw = code                        # before calibration (re-calibrating needs it)
         if self.calibration is not None and not code.no_face:
             code = self.calibration.apply_code(code)
+            if self.lip_refiner is not None and self.last_lips is not None and self.calibration.lips is not None:
+                code.blend = self._refine_lips(code.blend)
         if self.shaper is not None and not code.no_face:
             code = self.shaper(code, time.monotonic())
         code.t_ms = t_ms
@@ -220,6 +232,20 @@ class SenderCodec:
         self.seq = (self.seq + 1) & 0xFFFF
         self.last_size = len(buf)
         return buf
+
+
+    LIP_REST_QUIET, LIP_REST_RATE = 0.1, 0.01
+
+    def _refine_lips(self, blend: np.ndarray) -> np.ndarray:
+        """The calibrated blendshapes with the mouth corrected by this frame's lip points. The resting lip points
+        start as the calibration's and follow slowly (about 3 s) while the blendshapes say the mouth rests, so that a
+        camera that sees you differently from your photo does not leave the mouth askew."""
+        if self._lip_rest_of is not self.calibration:
+            self._lip_rest, self._lip_rest_of = np.array(self.calibration.lips, np.float64), self.calibration
+        off = self.last_lips - self._lip_rest
+        if blend[_MOUTH_IDX].max() < self.LIP_REST_QUIET:
+            self._lip_rest += self.LIP_REST_RATE * off
+        return self.lip_refiner(blend, off)
 
 
 # ── receiver ─────────────────────────────────────────────────────────────────

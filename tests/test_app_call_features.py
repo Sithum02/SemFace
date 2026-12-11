@@ -666,3 +666,32 @@ def test_wav_files_stand_in_for_the_microphone_and_the_speaker(tmp_path):
     assert 15 <= len(got) <= 40                                                  # real time, not all at once
     out, sr = sf.read(tmp_path / "out.wav")
     assert sr == 24000 and abs(int((out > 0.2).sum()) - 4800) <= 480 and len(played) > 10
+
+
+def test_a_call_with_a_window_is_measured_too(tmp_path):
+    import json
+    import time
+    from types import SimpleNamespace as NS
+    from semface.app.headless import HeadlessRunner
+
+    stats = tmp_path / "call_stats" / "Host.json"
+    args = NS(name="Host", room="fyp", renderer="stub", fp16=True, bundle=3, no_bundle_delta=False, bundle_max_ms=0, fps=30,
+              video=None, self_preview_fps=0, speaks="en", hear="es", frames_out=None, stats_every=0.02, warmup=0.0,
+              stats_json=str(stats), duration=0)
+    count = NS(total_packets=0, total_bytes=0)
+    codec = NS(received=0, lost=0, dropped=0, ready=True)
+    remote = NS(peer_id="p", name="Guest", codec=codec, renders=NS(total_packets=0))
+    peer = NS(_channels_open=True, stats_tx=NS(motion=count), stats_rx=NS(motion=count), transport_counters=lambda: None)
+    app = NS(frame_hook=None, peers={"p": peer}, remotes={"p": remote}, _tx_video=count, relay=object(), sender=None,
+             self_preview=False, self_codec=None, source=NS(), bundler=NS(fmt="R"), running=True)
+    finish = HeadlessRunner(app, args).watch()
+    for i in range(30):
+        codec.received += 3
+        if i == 15:
+            codec.received = 0                          # they reconnected: the counters begin again
+        app.frame_hook("Guest", None, None, 120, 16.0)
+        time.sleep(0.01)
+    finish()
+    out = json.loads(stats.read_text(encoding="utf-8"))
+    assert out["hears"] == "es" and out["peers"]["Guest"]["rx_codes_per_s"] > 0
+    assert out["peers"]["Guest"]["latency_ms"]["p50"] == 120

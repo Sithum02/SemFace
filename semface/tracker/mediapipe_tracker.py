@@ -39,8 +39,9 @@ import numpy as np
 from semface.code.semantic_code import FLAG_NO_FACE, SemanticCode
 
 from . import smoothing as _smooth
+from semface.code.lip_refine import lip_points
+
 from .convert import angles_from_matrix, categories_to_arkit, mirror_code, position_from_landmarks
-from .one_euro import OneEuroFilter
 
 if importlib.util.find_spec("mediapipe") is None:      # cheap check; the real import is lazy
     raise ImportError("mediapipe is not installed; see setup/tracker.md "
@@ -63,8 +64,8 @@ class TrackerConfig:
     smoothing: bool = True
     # One-Euro settings: (min_cutoff Hz, beta). Angles are in degrees, so
     # their beta is small; blend speeds reach ~10/s on blinks.
-    angle_filter: tuple[float, float] = (1.0, 0.02)
-    position_filter: tuple[float, float] = (1.0, 2.0)
+    angle_filter: tuple[float, float] = _smooth.ANGLES
+    position_filter: tuple[float, float] = _smooth.POSITION
     blend_filter: tuple[float, float] = _smooth.OTHER     # eyes, brows, cheeks, nose
     mouth_filter: tuple[float, float] = _smooth.MOUTH     # faster: speech is (smoothing.py says why)
     d_cutoff: float = 1.0
@@ -142,6 +143,7 @@ class MediaPipeTracker:
             kwargs["result_callback"] = self._on_result
         self._landmarker = api["FaceLandmarker"].create_from_options(api["FaceLandmarkerOptions"](**kwargs))
         self._last_ts = -1
+        self.last_lips: Optional[np.ndarray] = None            # the newest frame's lip points (code/lip_refine.py)
         self._make_filters()
 
     # ── public API ───────────────────────────────────────────────────────────
@@ -199,10 +201,9 @@ class MediaPipeTracker:
 
     def _make_filters(self) -> None:
         c = self.cfg
-        mc = np.array([c.angle_filter[0]] * 3 + [c.position_filter[0]] * 3)
-        bt = np.array([c.angle_filter[1]] * 3 + [c.position_filter[1]] * 3)
-        self._pose_f = OneEuroFilter(mc, bt, c.d_cutoff)
+        self._pose_f = _smooth.pose_filter(c.angle_filter, c.position_filter, c.d_cutoff)
         self._blend_f = _smooth.blend_filter(c.mouth_filter, c.blend_filter, c.d_cutoff)
+        self._lip_f = _smooth.lip_filter()
 
     def _next_ts(self, t_ms: int) -> int:
         """MediaPipe needs strictly increasing timestamps."""
@@ -225,6 +226,7 @@ class MediaPipeTracker:
         t32 = t_ms & 0xFFFFFFFF
         if not result.face_landmarks:
             self._make_filters()
+            self.last_lips = None
             return TrackResult(SemanticCode.empty(t32), infer_ms=infer_ms)
         lm = np.array([(p.x, p.y, p.z) for p in result.face_landmarks[0]], np.float32)
         blend = categories_to_arkit(result.face_blendshapes[0]) if result.face_blendshapes \
@@ -238,10 +240,14 @@ class MediaPipeTracker:
         if self.cfg.mirrored_input:
             raw = mirror_code(raw)
         code = raw
+        lips = None if M is None or self.cfg.mirrored_input else lip_points(lm, raw.pose[:3], w, h)
         if self.cfg.smoothing:
             t_s = t_ms / 1000.0
+            if lips is not None:
+                lips = self._lip_f(lips.ravel(), t_s).reshape(lips.shape)
             code = SemanticCode(t32, self._pose_f(raw.pose, t_s),
                                 np.clip(self._blend_f(raw.blend, t_s), 0.0, 1.0))
+        self.last_lips = lips
         return TrackResult(code, lm, M, raw.pose, raw.blend, infer_ms)
 
 

@@ -160,6 +160,7 @@ class TranslatedStream:
     def close(self) -> None:
         self.closed = True
         self._task.cancel()
+        self.engine.release_tts(self.key)
 
     async def _pump(self) -> None:
         """Send every queued item when it is due (minus the send lead)."""

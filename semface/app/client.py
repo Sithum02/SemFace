@@ -45,6 +45,7 @@ import numpy as np
 from aiortc import RTCIceServer
 
 from semface.code.bundle import Bundler, datachannel_wire_bytes, recode_r, to_legacy
+from semface.code.lip_refine import LipRefiner
 from semface.code.static_coder import LEGACY_TABLES
 from semface.code.static_coder import known_tables as known_motion_tables
 from semface.code.static_coder import load_tables as load_motion_tables
@@ -434,6 +435,8 @@ class ConferenceApp:
             print(f"  tracker: {args.tracker}")
             self.sender: Optional[SenderCodec] = SenderCodec(make_tracker(args.tracker))
             self.sender.shaper = self.shaper
+            if args.lip_correction:
+                self.sender.lip_refiner = LipRefiner.default()
             if self.tracked_avatar is not None and args.avatar:
                 # The reference is someone else's face: your own neutral can
                 # only come from your camera.
@@ -537,9 +540,10 @@ class ConferenceApp:
         code = self.sender.last_raw
         if code is None or code.no_face:
             return
-        self._calib_frames.append(code.blend.copy())
+        self._calib_frames.append((code.blend.copy(), self.sender.last_lips))
         if len(self._calib_frames) >= CAMERA_CALIB_FRAMES:
-            self.sender.calibration = NeutralCalibration.from_frames(np.stack(self._calib_frames))
+            blends, lips = zip(*self._calib_frames)
+            self.sender.calibration = NeutralCalibration.from_frames(np.stack(blends), lips)
             self._calib_frames = None
             self.sender.request_keyframe()
             self._notices.put("Neutral face set from your camera")
@@ -2418,6 +2422,9 @@ def parse_args(argv=None):
                         "gagavatar or lam (neural, need their weights)")
     g.add_argument("--device", default=None,
                    help="Device for the renderer, e.g. cuda or cpu (default: its own choice)")
+    g.add_argument("--lip-correction", action=argparse.BooleanOptionalAction, default=True,
+                   help="correct the mouth values you send so that your drawn lips follow your own "
+                        "(needs the calibration; weights/lip_refine.npz)")
     g.add_argument("--calibrate", action=argparse.BooleanOptionalAction, default=True,
                    help="Send expression relative to your neutral face, measured on the first "
                         "reference frame (on by default; --no-calibrate sends raw blendshapes)")
@@ -2533,7 +2540,7 @@ def parse_args(argv=None):
     g.add_argument("--warmup", type=float, default=5.0,
                    help="Seconds after a peer is ready before the measurement window opens")
     g.add_argument("--stats-json", default=None, metavar="PATH",
-                   help="Write the measurement summary here when leaving")
+                   help="Write the measurement summary here when leaving (with or without a window)")
 
     p.add_argument("--verbose", action="store_true")
     args = p.parse_args(argv)
@@ -2635,7 +2642,13 @@ def main(argv=None):
         log.exception("could not start the call")
         ui.show_error("Could not start the call", str(exc))
         return 1
+    finish = None
+    if args.stats_json:
+        from .headless import HeadlessRunner
+        finish = HeadlessRunner(app, args).watch()
     app.run()
+    if finish is not None:
+        finish()
     return 0
 
 

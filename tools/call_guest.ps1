@@ -72,9 +72,11 @@ elseif (-not $Teacher) {
 if ((-not $NoPersonal) -and (Test-Path $personal)) { $a += @("--my-refiner", $personal); Write-Host "personal refiner: $personal" }
 # measured 7 Dec on the RTX 4060: GAGAvatar's own refiner runs 24 fps in fp32 but 19.6 in fp16
 if ($Teacher) { $a += "--no-fp16" }
-if ($Measure -gt 0) {   # paper gap 7: no window; fps, capture-to-drawn latency (clock offset from pings) and kbps to JSON
-  $stats = Join-Path $repo ("outputs\call_stats\" + $Name + "_" + (Get-Date -Format "yyyyMMdd_HHmmss") + ".json")
-  $a += @("--headless", "--duration", "$Measure", "--stats-json", $stats)
+# fps, capture-to-drawn latency (clock offset from pings) and kbps, written when the call ends
+$stats = Join-Path $repo ("outputs\call_stats\" + $Name + "_" + (Get-Date -Format "yyyyMMdd_HHmmss") + ".json")
+$a += @("--stats-json", $stats)
+if ($Measure -gt 0) {
+  $a += @("--headless", "--duration", "$Measure")
   Write-Host "measuring for $Measure s without a window; summary -> $stats"
 }
 if ($DryRun) { Write-Host "$py $($a -join ' ')"; Write-Host "TORCH_HOME=$env:TORCH_HOME"; return }

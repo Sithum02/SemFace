@@ -56,12 +56,14 @@ def corr(a: np.ndarray, b: np.ndarray) -> float:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--maps", nargs="+", required=True, help="NAME=map.npz; NAME_raw: without the sender's smoothing, NAME_old: with the one before 11 Dec")
+    ap.add_argument("--maps", nargs="+", required=True, help="NAME=map.npz; NAME_raw: without the sender's smoothing, NAME_old: with the one before 11 Dec, "
+                    "NAME_lip: with the sender's lip correction")
     ap.add_argument("--split", default="val")
     ap.add_argument("--prep", type=Path, default=PREP)
     ap.add_argument("--clips", type=int, default=12)
     ap.add_argument("--frames", type=int, default=80)
     ap.add_argument("--student", default="weights/refiner/student_v5.pt")
+    ap.add_argument("--lip-refine", nargs="+", default=["weights/lip_refine.npz"], help="for NAME_lip, NAME_lip1, NAME_lip2, ...")
     ap.add_argument("--out", default="outputs/map_real/eval.json")
     ap.add_argument("--emica", action="store_true", help="also the ceiling: EMICA's expression and jaw of every real "
                     "frame, not through any map (eyes and the resting offset from the first map)")
@@ -116,6 +118,11 @@ def main() -> None:
         old = np.clip((z["blend"][idx] - n) / np.maximum(1 - n, 1e-3), 0, 1)        # ... and sent before 11 Dec
         real = np.clip((z["raw_blend"][idx] - n) / np.maximum(1 - n, 1e-3), 0, 1)   # what the camera saw
         sw, sh = z["src_size"]
+        if any("_lip" in n_ for n_ in maps):
+            from semface.code.lip_refine import LipRefiner, lip_offsets
+            lm, rp = z["landmarks"], z["raw_pose"]
+            off = lip_offsets(lm, rp, z["t_ms"], (z["flags"] & 1) == 0, z["neutral_idx"], sw, sh)
+            lip = {f"_lip{i or ''}": LipRefiner.load(f)(send, off[idx]) for i, f in enumerate(args.lip_refine)}
         rf = np.array([face_frame(z["landmarks"][i], sw, sh) for i in idx])
         if args.emica:
             import torch
@@ -140,7 +147,7 @@ def main() -> None:
         for name, m in maps.items():
             got, ok = [], []
             for k, i in enumerate(idx):
-                fl = dict((m or first)(real[k] if name.endswith("_raw") else old[k] if name.endswith("_old") else send[k], z["pose"][i]))
+                fl = dict((m or first)(real[k] if name.endswith("_raw") else old[k] if name.endswith("_old") else lip[name[name.index("_lip"):]][k] if "_lip" in name else send[k], z["pose"][i]))
                 if m is None:
                     if int(i) not in ex:
                         got.append(None)
