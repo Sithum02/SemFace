@@ -641,3 +641,28 @@ def test_echo_is_removed_between_the_speaker_and_the_relay(monkeypatch):
     assert "echo cut" in app._dsp_text()
     # the stamp marks when the first *sent* sample was captured: earlier by the DSP's delay
     assert sent[-1][1] == int(100000.0 - 20 - app.dsp.latency_ms) and app.dsp.latency_ms > 5
+
+
+def test_wav_files_stand_in_for_the_microphone_and_the_speaker(tmp_path):
+    import time
+
+    import soundfile as sf
+
+    from semface.app import media
+    tone = np.sin(np.arange(16000 // 5) * 0.1).astype(np.float32) * 0.5          # 0.2 s at 16 kHz
+    sf.write(tmp_path / "in.wav", tone, 16000)
+    got = []
+    mic = media.WavMic(got.append, 20, str(tmp_path / "in.wav"), start_after_s=0.04)
+    spk = media.WavSpeaker(str(tmp_path / "out.wav"), 24000)
+    played = []
+    spk.on_played = played.append
+    spk.push("a", np.full(4800, 0.25, np.float32))
+    mic.start(); spk.start()
+    time.sleep(0.6)
+    mic.close(); spk.close()
+    pcm = np.concatenate(got)
+    assert mic.sample_rate == 16000 and all(len(g) == 320 for g in got)
+    assert np.allclose(pcm[:640], 0) and np.allclose(pcm[640:640 + len(tone)], tone, atol=1e-3)   # silence, then the file
+    assert 15 <= len(got) <= 40                                                  # real time, not all at once
+    out, sr = sf.read(tmp_path / "out.wav")
+    assert sr == 24000 and abs(int((out > 0.2).sum()) - 4800) <= 480 and len(played) > 10

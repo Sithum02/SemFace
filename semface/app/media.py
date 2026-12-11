@@ -293,6 +293,54 @@ class MicReader:
             pass
 
 
+class _RealTime:
+    """Calls `tick()` every `period_s`, on the wall clock (a sound card's job, without one)."""
+
+    def __init__(self, tick: Callable[[], None], period_s: float):
+        self._tick, self._period, self._on = tick, period_s, False
+
+    def start(self):
+        self._on = True
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def stop(self):
+        self._on = False
+
+    def _run(self):
+        due = time.perf_counter()
+        while self._on:
+            due += self._period
+            wait = due - time.perf_counter()
+            if wait > 0:
+                time.sleep(wait)
+            elif wait < -1.0:                       # the machine slept: start again from now
+                due = time.perf_counter()
+            self._tick()
+
+
+class WavMic:
+    """A MicReader that plays a WAV file instead of a microphone, in real time, then silence (tests, demos)."""
+
+    def __init__(self, on_chunk: Callable[[np.ndarray], None], chunk_ms: int, path: str, start_after_s: float = 0.0):
+        import soundfile as sf
+        pcm, self.sample_rate = sf.read(path, dtype="float32", always_2d=True)
+        self._pcm = np.concatenate([np.zeros(int(start_after_s * self.sample_rate), np.float32), pcm.mean(1)])
+        self.name = f"file {path}"
+        self._n, self._at, self._on_chunk = int(self.sample_rate * chunk_ms / 1000), 0, on_chunk
+        self._clock = _RealTime(self._tick, chunk_ms / 1000)
+
+    def _tick(self):
+        chunk = self._pcm[self._at:self._at + self._n]
+        self._at += self._n
+        self._on_chunk(np.pad(chunk, (0, self._n - chunk.size)))
+
+    def start(self):
+        self._clock.start()
+
+    def close(self):
+        self._clock.stop()
+
+
 class SpeakerMixer:
     """Sums every peer's decoded audio into one output stream.
 
@@ -302,7 +350,6 @@ class SpeakerMixer:
 
     def __init__(self, sample_rate: int = 24000, blocksize: int = 480,
                  device: Optional[int] = None, buffer_seconds: float = 1.5):
-        sd = _sd()
         self.sample_rate = sample_rate
         self._cap = int(sample_rate * buffer_seconds)
         # Called on the audio thread with every block as played (the echo
@@ -311,11 +358,18 @@ class SpeakerMixer:
         self._buffers: dict[str, np.ndarray] = {}
         self._lock = threading.Lock()
         self.underruns = 0
-        self._stream = sd.OutputStream(
+        self._stream = self._open(sample_rate, blocksize, device)
+
+    def _open(self, sample_rate: int, blocksize: int, device: Optional[int]):
+        return _sd().OutputStream(
             samplerate=sample_rate, channels=1, dtype="float32",
             blocksize=blocksize, device=device, callback=self._cb)
 
     def _cb(self, outdata, frames, time_info, status):
+        outdata[:, 0] = self._mix(frames)
+
+    def _mix(self, frames: int) -> np.ndarray:
+        """The next `frames` samples to play."""
         mix = np.zeros(frames, dtype=np.float32)
         starved = False
         with self._lock:
@@ -330,13 +384,13 @@ class SpeakerMixer:
         if starved:
             self.underruns += 1
         np.clip(mix, -1.0, 1.0, out=mix)
-        outdata[:, 0] = mix
         hook = self.on_played
         if hook is not None:
             try:
                 hook(mix)
             except Exception:                       # never take the audio thread down
                 pass
+        return mix
 
     def push(self, peer_id: str, pcm: np.ndarray, cap_s: Optional[float] = None):
         """Queue audio for one source. `cap_s` overrides the buffer limit for
@@ -377,6 +431,28 @@ class SpeakerMixer:
             self._stream.close()
         except Exception:
             pass
+
+
+class WavSpeaker(SpeakerMixer):
+    """A SpeakerMixer that writes what it would play to a WAV file, in real time, and needs no sound card."""
+
+    def __init__(self, path: str, sample_rate: int = 24000, blocksize: int = 480, **kw):
+        import soundfile as sf
+        self._file = sf.SoundFile(path, "w", sample_rate, 1, subtype="PCM_16")
+        self._block = blocksize
+        super().__init__(sample_rate, blocksize, **kw)
+
+    def _open(self, sample_rate: int, blocksize: int, device: Optional[int]):
+        return _RealTime(lambda: self._file.write(self._mix(self._block)), blocksize / sample_rate)
+
+    @property
+    def output_latency_ms(self) -> float:
+        return 0.0
+
+    def close(self):
+        self._stream.stop()
+        time.sleep(0.1)
+        self._file.close()
 
 
 class LatestSlot:
@@ -463,6 +539,7 @@ class AVSync:
         # One tuple, so the render and UI threads can never read a new
         # timestamp against a stale anchor.
         self._anchor: Optional[Tuple[int, float]] = None
+        self._face: Optional[Tuple[float, float]] = None     # (t_ms, perf_counter) under a translated voice
 
     def note_audio_push(self, t_ms: int, delay_ms: float) -> None:
         """Audio captured at `t_ms` becomes audible `delay_ms` from now."""
@@ -476,6 +553,36 @@ class AVSync:
             return None
         t_ms, audible_at = anchor
         return t_ms + (time.perf_counter() - audible_at) * 1000.0
+
+    # A translated voice starts each clause when its translation is ready, so its playhead jumps at every clause: by
+    # 1.2 s on average in the relay runs of 11 Dec, back (the face would freeze) as often as forward (it would skip).
+    # The lips do not need the face to follow: they come from the translated audio (the 'M' track, at the audio
+    # playhead). So the head, eyes and brows follow smoothly: never slower than 0.6x, never faster than 1.3x.
+    FACE_SLOWEST, FACE_FASTEST, FACE_CATCH_UP_MS, FACE_SNAP_MS = 0.6, 1.3, 4000.0, 15000.0
+
+    def face_playhead_t_ms(self, shown_t_ms: Optional[float] = None, now: Optional[float] = None) -> Optional[float]:
+        """The capture instant the face should show under a translated voice: the audio playhead, followed smoothly.
+        `shown_t_ms`: the code on screen now, where to start from. One caller (the render loop)."""
+        target = self.playhead_t_ms()
+        if target is None:
+            return None
+        now = time.perf_counter() if now is None else now
+        face = self._face
+        if face is None:
+            face = (target if shown_t_ms is None else float(shown_t_ms), now)
+        t, at = face
+        behind = float(diff_t_ms(int(target) & 0xFFFFFFFF, int(t) & 0xFFFFFFFF))
+        if abs(behind) > self.FACE_SNAP_MS:
+            t = target
+        else:
+            rate = 1.0 + behind / self.FACE_CATCH_UP_MS
+            t += min(self.FACE_FASTEST, max(self.FACE_SLOWEST, rate)) * (now - at) * 1000.0
+        self._face = (t, now)
+        return t
+
+    def face_follows_audio(self) -> None:
+        """Back to an original voice: the face is in step with it again."""
+        self._face = None
 
 
 class MotionJitterBuffer:

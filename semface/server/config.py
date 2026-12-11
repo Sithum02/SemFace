@@ -27,7 +27,10 @@ class ServerConfig:
     # outputs/relay_delay_sweep): heard delay p50 5.08 / p95 7.81 s and no mid-clause stalls, where D = 4 without the
     # margin stalled in 24 % of clauses and D = 6 heard 6.04 s. The heard delay cannot go below ~4.9 s anyway:
     # Spanish TTS runs ~1.5x the source clause, so a smaller D only makes clauses late.
-    delay_s: float = 4.0
+    # 6 s since 11 Dec: replayed on the clauses of four relay runs (en->es, en->fr, es->en, fr->en), D = 6 is heard no
+    # later than D = 4 (p50 6.5 / 6.6 / 6.9 / 7.3 s against 6.4 / 6.3 / 6.9 / 7.3), because most clauses are not ready
+    # before 6 s anyway; but more of them start on time, so the voice is sped up less (mean 1.14-1.24x, was 1.26-1.29x).
+    delay_s: float = 6.0
     max_speedup: float = 1.3
     min_gap_s: float = 0.15
     send_lead_s: float = 0.06  # send each 20 ms frame this much before it is due (network jitter)
@@ -68,7 +71,7 @@ class ServerConfig:
     enrol_seconds: float = 15.0
     enrol_min_s: float = 3.0
     reference_max_s: float = 10.0
-    condition_reference: bool = False
+    condition_reference: bool = True  # trim the reference and bring it to -20 dBFS: the clone copies its loudness
 
     # models
     fake_models: bool = False  # CPU stand-ins (tests, network checks without a GPU)

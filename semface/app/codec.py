@@ -45,6 +45,7 @@ log = logging.getLogger("codec")
 _MASK = 0xFFFFFFFF
 _ART_IDX = np.array(MOUTH_ARTICULATION_IDX, dtype=np.int64)
 N_ARTICULATION = len(MOUTH_ARTICULATION)          # 22
+_REST = np.zeros(N_ARTICULATION, np.float32)   # the resting mouth (codes are relative to the sender's neutral face)
 
 HOLD_MS = 150.0          # mouth data older than this starts fading back to the webcam
 FADE_OUT_MS = 150.0      # ... over this long
@@ -228,6 +229,8 @@ class MouthTrack:
     audio's t_ms axis. `sample(t)` gives the articulation at t (linearly
     interpolated) and its blend weight against the webcam mouth."""
 
+    REORDER_MS = 100.0                  # an older sample within this is a late packet; further back, a new clause
+
     def __init__(self, hold_ms: float = HOLD_MS, fade_out_ms: float = FADE_OUT_MS,
                  fade_in_ms: float = FADE_IN_MS, keep_ms: float = 60000.0):
         self.hold_ms, self.fade_out_ms, self.fade_in_ms = hold_ms, fade_out_ms, fade_in_ms
@@ -258,6 +261,13 @@ class MouthTrack:
                 self._origin = int(t_ms) & _MASK
             u = self._unwrap(t_ms)
             i = bisect.bisect_right(self._t, u)
+            if self._t and u < self._t[-1] - self.REORDER_MS:
+                # A translation often lasts longer than its source, so a clause's last samples lie past the start of
+                # the next clause on this axis. When the next clause starts, they are spent: left in, the two clauses'
+                # mouths would be mixed, sample by sample, for the length of the overlap (up to 11 Dec they were).
+                k = bisect.bisect_left(self._t, u)
+                del self._t[k:], self._v[k:], self._seg[k:]
+                i = len(self._t)
             if i > 0 and self._t[i - 1] == u:       # same instant again: replace
                 self._v[i - 1] = art
                 return
@@ -346,7 +356,7 @@ class ReceiverCodec:
     def __init__(self, renderer, *, render_lock: Optional[threading.Lock] = None,
                  hold_ms: float = HOLD_MS, fade_out_ms: float = FADE_OUT_MS,
                  fade_in_ms: float = FADE_IN_MS, mouth_step_ms: float = MOUTH_STEP_MS,
-                 jitter_len: int = 400):
+                 jitter_len: int = 600):
         self.renderer = renderer
         self.render_lock = render_lock or threading.Lock()
         self.avatar = None
@@ -485,10 +495,16 @@ class ReceiverCodec:
 
     # render side
 
-    def code_for(self, t_ms: Optional[float], slack_ms: float = 10.0) -> Optional[SemanticCode]:
+    def code_for(self, t_ms: Optional[float], slack_ms: float = 10.0,
+                 mouth_t_ms: Optional[float] = None, translated: bool = False) -> Optional[SemanticCode]:
         """The code to draw at playhead `t_ms` (None = no audio: newest code):
         the newest webcam code due by then, with the audio-driven mouth at
-        `t_ms` merged in."""
+        `t_ms` merged in.
+
+        Under a translated voice the face runs on its own, smoother clock
+        (AVSync.face_playhead_t_ms): `mouth_t_ms` is then the voice's playhead,
+        and between its clauses the mouth rests (`translated`), instead of
+        silently speaking the other language."""
         due = self.jitter.take_due(t_ms, slack_ms)
         if due is not None:
             self.code = due
@@ -508,7 +524,9 @@ class ReceiverCodec:
                     if alpha > 0.0:
                         self.interp_alpha = alpha
                         code = interpolate(code, nxt, alpha)
-        sample = self.mouth.sample(t_ms)
+        sample = self.mouth.sample(t_ms if mouth_t_ms is None else mouth_t_ms)
+        if translated:
+            code = code.with_mouth(_REST)
         if sample is None:
             return code
         art, weight = sample
@@ -517,7 +535,8 @@ class ReceiverCodec:
 
     def frame_for(self, t_ms: Optional[float], slack_ms: float = 10.0,
                   only_if_changed: bool = False, *, now: Optional[float] = None,
-                  cam_off: bool = False, voice: float = 0.0) -> Optional[np.ndarray]:
+                  cam_off: bool = False, voice: float = 0.0, mouth_t_ms: Optional[float] = None,
+                  translated: bool = False) -> Optional[np.ndarray]:
         """Render the face for playhead `t_ms`. Returns the renderer's RGB frame,
         or None when there is nothing to draw (no avatar or code yet, no face,
         or - with only_if_changed - nothing new since the last frame).
@@ -528,15 +547,15 @@ class ReceiverCodec:
         if self.avatar is None:
             return None
         if self.motion is not None:
-            return self._frame_natural(t_ms, slack_ms, only_if_changed, now, cam_off, voice)
-        code = self.code_for(t_ms, slack_ms)
+            return self._frame_natural(t_ms, slack_ms, only_if_changed, now, cam_off, voice, mouth_t_ms, translated)
+        code = self.code_for(t_ms, slack_ms, mouth_t_ms, translated)
         if code is None or code.no_face:
             return None
         # A new webcam code always re-renders; audio-driven mouth (and its
         # fades) re-renders at most once per mouth step.
         step = None
         if self.mouth_weight > 0.0 and t_ms is not None:
-            step = int(t_ms // self.mouth_step_ms)
+            step = int((t_ms if mouth_t_ms is None else mouth_t_ms) // self.mouth_step_ms)
         if self.interp_alpha > 0.0 and t_ms is not None:
             step = (step, int(t_ms // self.interp_ms))
         key = (self._serial, step, id(self.avatar))
@@ -550,14 +569,14 @@ class ReceiverCodec:
         self.last_frame_bgr = to_display_bgr(frame)
         return frame
 
-    def _frame_natural(self, t_ms, slack_ms, only_if_changed, now, cam_off, voice):
+    def _frame_natural(self, t_ms, slack_ms, only_if_changed, now, cam_off, voice, mouth_t_ms=None, translated=False):
         from .motion import changed
         nm = self.motion
         # The display runs ~lag_ms behind what it follows, so follow the code
         # due that much later: lips stay in sync with the voice.
         ahead = None if t_ms is None else t_ms + nm.lag_ms
         serial = self._serial
-        target = self.code_for(ahead, slack_ms)
+        target = self.code_for(ahead, slack_ms, None if mouth_t_ms is None else mouth_t_ms + nm.lag_ms, translated)
         fresh = self._serial != serial
         shown = nm.update(target, time.perf_counter() if now is None else now, fresh=fresh,
                           raw=self.code, cam_off=cam_off, voice=voice)

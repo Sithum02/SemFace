@@ -971,8 +971,63 @@ class NoiseSuppressor:
             self._post.reset()
 
 
+class AutoGain:
+    """Brings the voice to a normal loudness (about -23 dBFS while speaking), whatever the microphone.
+
+    Laptop microphones differ by 40 dB. A quiet one is hard to hear, and worse with translation: the relay clones the
+    voice with its loudness, so the translated voice was all but silent too (found 11 Dec, a -60 dBFS talker). The
+    gain is learnt from speech only (well above the noise floor, and not while the far side is heard, which would
+    turn up its echo), quickly for the first half second of it and slowly after that; peaks are bent, never clipped."""
+
+    TARGET_DB, MIN_DB, MAX_DB = -23.0, -12.0, 36.0
+    UP_DB_S, DOWN_DB_S, FIRST_DB_S = 6.0, 20.0, 80.0
+    KNEE = 0.5                                            # samples above this are bent towards 1
+
+    def __init__(self, sample_rate: int):
+        self.sample_rate = int(sample_rate)
+        self.reset()
+
+    def reset(self) -> None:
+        self.gain_db = 0.0
+        self._power = 0.0                                 # mean power of the voice so far (before the gain)
+        self._voiced_s = 0.0
+        self._floor = [0.0, 0.0]                          # lowest level of this and of the previous stretch (dB)
+        self._stretch_s = 0.0
+
+    def process(self, pcm: np.ndarray, hold: bool = False) -> np.ndarray:
+        """One chunk (any length), amplified. `hold`: do not learn from it."""
+        x = np.asarray(pcm, np.float32)
+        if x.size == 0:
+            return x
+        dur = x.size / self.sample_rate
+        power = float(np.mean(x.astype(np.float64) ** 2))
+        level = 10.0 * math.log10(power + 1e-12)
+        self._floor[0] = min(self._floor[0], level)
+        self._stretch_s += dur
+        if self._stretch_s > 4.0:
+            self._floor, self._stretch_s = [level, self._floor[0]], 0.0
+        before = self.gain_db
+        if not hold and level > max(min(self._floor) + 9.0, -75.0):
+            self._voiced_s += dur
+            a = max(dur / self._voiced_s, dur / 2.0)      # a plain mean at first, then the last ~2 s of speech
+            self._power += min(1.0, a) * (power - self._power)
+            want = self.TARGET_DB - 10.0 * math.log10(self._power + 1e-12)
+            want = min(self.MAX_DB, max(self.MIN_DB, want))
+            up, down = (self.FIRST_DB_S,) * 2 if self._voiced_s < 0.5 else (self.UP_DB_S, self.DOWN_DB_S)
+            self.gain_db += min(up * dur, max(-down * dur, want - self.gain_db))
+        if self.gain_db == 0.0 and before == 0.0:
+            y = x
+        else:
+            y = x * np.linspace(10 ** (before / 20), 10 ** (self.gain_db / 20), x.size, dtype=np.float32)
+        loud = np.abs(y) > self.KNEE
+        if loud.any():
+            k = self.KNEE
+            y = np.where(loud, np.sign(y) * (k + (1 - k) * np.tanh((np.abs(y) - k) / (1 - k))), y).astype(np.float32)
+        return y
+
+
 class VoiceProcessor:
-    """AEC then NS, the one object the client holds. Either stage can be off.
+    """AEC then NS (then, if asked, automatic gain), the one object the client holds. Each stage can be off.
 
     ``aec`` and ``ns`` may be flipped from any thread at any time; they are
     read once per 10 ms hop. Both stages share one STFT, so the latency and
@@ -980,9 +1035,11 @@ class VoiceProcessor:
 
     def __init__(self, mic_rate: int, far_rate: int = 24000, *, aec: bool = True,
                  ns: bool = True, ns_strength: float = 1.0, filter_ms: float = 150.0,
-                 max_delay_ms: float = 400.0):
+                 max_delay_ms: float = 400.0, agc: bool = False):
         self.echo = EchoCanceller(mic_rate, far_rate, filter_ms=filter_ms,
                                   max_delay_ms=max_delay_ms)
+        self.gain = AutoGain(mic_rate)
+        self.agc = bool(agc)
         self.echo._ns_strength = float(ns_strength)
         self.aec = bool(aec)
         self.ns = bool(ns)
@@ -995,7 +1052,10 @@ class VoiceProcessor:
         self.echo.far(pcm)
 
     def process(self, mic: np.ndarray) -> np.ndarray:
-        return self.echo._run(mic, bool(self.aec), bool(self.ns))
+        y = self.echo._run(mic, bool(self.aec), bool(self.ns))
+        if not self.agc:
+            return y
+        return self.gain.process(y, hold=bool(self.aec and self.echo._path.far_active))
 
     @property
     def delay_ms(self) -> Optional[float]:
@@ -1015,8 +1075,9 @@ class VoiceProcessor:
 
     def stats(self) -> dict:
         s = self.echo.stats()
-        s.update(aec=self.aec, ns=self.ns)
+        s.update(aec=self.aec, ns=self.ns, agc=self.agc, gain_db=round(self.gain.gain_db, 1))
         return s
 
     def reset(self) -> None:
+        self.gain.reset()
         self.echo.reset()

@@ -5,7 +5,8 @@
 #   ... -Lobby      open the lobby first (name, room, avatar), then the green room ('Join now')
 #   ... -Measure 120   run 120 s without a window and write fps/latency/kbps to outputs\call_stats\ (paper)
 # -Relay opens an SSH tunnel (ssh fyp-gpu) on 0.0.0.0:8770, so the guest reaches the server relay through
-# this laptop and the key never leaves it. Start the relay on the server first (setup/server.md section 8, --delay 7).
+# this laptop and the key never leaves it. It also starts the relay on the server (tools/relay_call.sh, about a minute)
+# and stops it when you leave the call; our training jobs there pause meanwhile.
 # Both laptops must be on the same Wi-Fi or phone hotspot. Run tools\call_firewall.ps1 -Ports once first (admin).
 # Uses the trained fast refiner (weights\refiner\student_base.pt) when present; -Teacher forces GAGAvatar's own.
 # Your personal refiner, when weights\personal\me\ holds one (made once with
@@ -37,6 +38,9 @@ Write-Host ""
 
 Start-Process powershell -WorkingDirectory $repo -ArgumentList "-NoExit", "-Command", "& '$py' -m semface.app.signaling"
 if ($Relay) {
+  Write-Host "Starting the translation relay on the GPU server (about a minute) ..." -ForegroundColor Green
+  ssh fyp-gpu "bash ~/semface/tools/relay_call.sh start"
+  if ($LASTEXITCODE -ne 0) { throw "The relay did not start. Try again, or call without -Relay." }
   # tunnel to the GPU server's relay, open to the hotspot so the guest can use it too
   Start-Process powershell -ArgumentList "-NoExit", "-Command", "Write-Host 'SSH tunnel to the relay (keep open)'; ssh -N -L 0.0.0.0:8770:localhost:8770 fyp-gpu"
 } elseif ($Audio) {
@@ -69,4 +73,6 @@ if ($Measure -gt 0) {   # paper gap 7: no window; fps, capture-to-drawn latency 
   $a += @("--headless", "--duration", "$Measure", "--stats-json", $stats)
   Write-Host "measuring for $Measure s without a window; summary -> $stats"
 }
-& $py @a
+try { & $py @a } finally {
+  if ($Relay) { ssh fyp-gpu "bash ~/semface/tools/relay_call.sh stop" }
+}

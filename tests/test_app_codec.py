@@ -12,7 +12,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import numpy as np  # noqa: E402
+import numpy as np
+import pytest  # noqa: E402
 
 from semface.app import _fallbacks  # noqa: E402
 from semface.app import codec as C  # noqa: E402
@@ -174,6 +175,63 @@ def test_mouth_track_out_of_order_insert():
     track.push(1040, A)
     art, w = track.sample(1060)
     assert w == 1.0 and np.allclose(art, 0.5 * A + 0.5 * B)
+
+
+def test_a_new_clause_replaces_the_old_clauses_tail():
+    # Clause 1 starts at 1000 and is spoken for 400 ms, past clause 2's start at 1200 on the same axis.
+    track = C.MouthTrack(fade_in_ms=0)
+    one, two = np.full(C.N_ARTICULATION, 0.8, np.float32), np.full(C.N_ARTICULATION, 0.1, np.float32)
+    for t in range(1000, 1400, 40):
+        track.push(t, one)
+    assert track.sample(1300)[0][0] == pytest.approx(0.8)            # clause 1's own tail, while it plays
+    for t in range(1210, 1400, 40):                                  # clause 2 begins: its stamps go back
+        track.push(t, two)
+    for t in range(1210, 1371, 10):
+        assert track.sample(t)[0][0] == pytest.approx(0.1)           # not a mixture of the two
+    track.push(1362, np.full(C.N_ARTICULATION, 0.5, np.float32))     # a slightly late packet is still put in place
+    assert len(track._t) > 5 and track._t == sorted(track._t)
+
+
+def test_under_a_translated_voice_the_mouth_rests_between_clauses():
+    from semface.code.channels import ARKIT_INDEX as I
+    rc, _ = receiver()
+    from semface.code.semantic_code import SemanticCode
+    blend = np.zeros(52, np.float32)
+    blend[I["jawOpen"]], blend[I["mouthSmileLeft"]], blend[I["browInnerUp"]] = 0.7, 0.4, 0.5
+    rc.jitter.put(SemanticCode(1000, np.zeros(6, np.float32), blend))
+    code = rc.code_for(1000, 0.0, mouth_t_ms=900, translated=True)
+    assert code.blend[I["jawOpen"]] == 0.0                           # not the webcam's silent speech
+    assert code.blend[I["mouthSmileLeft"]] == pytest.approx(0.4) and code.blend[I["browInnerUp"]] == pytest.approx(0.5)
+    rc.mouth.push(900, np.full(C.N_ARTICULATION, 0.3, np.float32))
+    for t in range(940, 1101, 40):
+        rc.mouth.push(t, np.full(C.N_ARTICULATION, 0.3, np.float32))
+    code = rc.code_for(1000, 0.0, mouth_t_ms=1060, translated=True)  # the voice is elsewhere than the face
+    assert code.blend[I["jawOpen"]] == pytest.approx(0.3)
+
+
+def test_the_face_follows_a_translated_voice_smoothly():
+    import time
+
+    from semface.app.media import AVSync
+    s, now = AVSync(), time.perf_counter()
+    s._anchor = (100_000, now)                                       # the voice is at 100.0 s of their clock
+    t0 = s.face_playhead_t_ms(shown_t_ms=106_000, now=now)           # the face was live, 6 s ahead
+    assert t0 == pytest.approx(106_000)
+    seen, t = [t0], now
+    for k in range(1, 30 * 30):
+        t = now + k / 30
+        s._anchor = (100_000 + int(k * 1000 / 30) - (2000 if k > 600 else 0), t)   # at 20 s the voice jumps back 2 s
+        real, time.perf_counter = time.perf_counter, lambda t=t: t
+        try:
+            seen.append(s.face_playhead_t_ms(now=t))
+        finally:
+            time.perf_counter = real
+    step = np.diff(seen) * 30 / 1000                                 # speed: 1 = real time
+    assert step.min() >= 0.59 and step.max() <= 1.31                 # never frozen, never skipping
+    assert abs(seen[590] - (100_000 + 590 * 1000 / 30)) < 500        # it has caught up with the voice
+    assert abs(seen[-1] - (100_000 + 899 * 1000 / 30 - 2000)) < 500
+    s.face_follows_audio()
+    assert s._face is None
 
 
 # ── jitter / playhead timing ─────────────────────────────────────────────────

@@ -57,7 +57,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="on Turing keep the whole TTS in float32 (default: talker in float16, ~20%% faster)")
     g.add_argument("--tts-mode", default=d.tts_mode, choices=["xvector", "icl"])
     g.add_argument("--enrol-seconds", type=float, default=d.enrol_seconds)
-    g.add_argument("--condition-reference", action="store_true")
+    g.add_argument("--condition-reference", action=argparse.BooleanOptionalAction, default=d.condition_reference,
+                   help="trim the voice reference and bring it to a normal loudness")
     g = p.add_argument_group("mouth")
     g.add_argument("--mouth", default=d.mouth, choices=["null", "lam", "a2m", "none"])
     g.add_argument("--mouth-device", default=d.mouth_device)

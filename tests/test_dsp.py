@@ -474,6 +474,37 @@ def test_reset_restores_a_fresh_state():
     assert a.delay_ms is not None
 
 
+def test_auto_gain_makes_quiet_and_loud_voices_equally_loud():
+    from semface.app.dsp import AutoGain
+    rng = np.random.default_rng(0)
+    sr = 16000
+    speech = np.concatenate([np.concatenate([rng.standard_normal(sr // 2), np.zeros(sr // 4)]) for _ in range(16)])
+
+    def level(x):
+        return 10 * np.log10(np.mean(x[np.abs(x) > 0] ** 2))
+
+    for db in (-60, -40, -23, -15):
+        x = (speech * 10 ** (db / 20) + rng.standard_normal(speech.size) * 10 ** (-95 / 20)).astype(np.float32)
+        g = AutoGain(sr)
+        y = np.concatenate([g.process(x[i:i + 320]) for i in range(0, len(x), 320)])
+        voiced = y[len(y) * 3 // 4:][np.repeat(np.arange(len(y) // 4) % (sr * 3 // 4) < sr // 2, 1)]
+        assert abs(10 * np.log10(np.mean(voiced ** 2)) + 23) < 2.5, db
+        assert np.abs(y).max() <= 1.0 and y.dtype == np.float32 and len(y) == len(x)
+
+
+def test_auto_gain_ignores_silence_steady_noise_and_the_far_side():
+    from semface.app.dsp import AutoGain
+    rng = np.random.default_rng(1)
+    g = AutoGain(16000)
+    for _ in range(500):
+        g.process((rng.standard_normal(320) * 1e-3).astype(np.float32))      # 10 s of steady room noise
+    assert abs(g.gain_db) < 1.5
+    g.process(np.zeros(320, np.float32))
+    for _ in range(100):
+        g.process((rng.standard_normal(320) * 0.02).astype(np.float32), hold=True)
+    assert abs(g.gain_db) < 1.5
+
+
 @pytest.mark.parametrize("rate", [48000, 44100, 16000, 8000, 96000, 22050])
 def test_weird_inputs_never_raise(rate):
     rng = np.random.default_rng(2)

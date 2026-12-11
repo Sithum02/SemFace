@@ -67,7 +67,7 @@ from .codec import (RENDERERS, TRACKERS, ReceiverCodec, SenderCodec, calibration
                     pack_tracked_avatar, split_reference_items)
 from .media import (AVSync, CameraReader, ClockSync, FramePacer, LatestSlot, MicReader, RateMeter,
                     SpeakerMixer, VideoFileReader, capture_clock_ms, clock_ms_at, grab_video_frames,
-                    list_devices, probe_input_rate, render_aim)
+                    WavMic, WavSpeaker, list_devices, probe_input_rate, render_aim)
 from .opus_codec import SAMPLE_RATE
 from .peer import (DEFAULT_STUN, RELAY_AFTER_S, NeuralPeer, build_ice_servers,
                    restrict_host_candidates)
@@ -360,6 +360,8 @@ class ConferenceApp:
         aec, ns = getattr(args, "aec", None), getattr(args, "noise_suppression", None)
         self.aec_on = bool(prefs.get("aec", True)) if aec is None else bool(aec)
         self.ns_on = bool(prefs.get("noise_suppression", True)) if ns is None else bool(ns)
+        agc = getattr(args, "agc", None)                # automatic microphone volume
+        self.agc_on = bool(prefs.get("agc", True)) if agc is None else bool(agc)
         self.dsp: Optional[VoiceProcessor] = None
         # Natural motion (motion.py): faces always move like real heads. The
         # command line wins, else the saved setting, else on.
@@ -480,7 +482,8 @@ class ConferenceApp:
                 on_mouth=self._on_mouth, on_tx=self._tx_audio.add,
                 on_rx=self._on_voice_rx, on_caption=self._on_caption,
                 on_notice=self._notices.put)
-            self.speaker = SpeakerMixer(SAMPLE_RATE, device=args.output_device)
+            self.speaker = (WavSpeaker(args.speaker_wav, SAMPLE_RATE) if args.speaker_wav
+                            else SpeakerMixer(SAMPLE_RATE, device=args.output_device))
 
     def _calibrate(self, frames: list) -> None:
         """Send expression relative to the neutral reference frame (frames[0])."""
@@ -575,17 +578,22 @@ class ConferenceApp:
         if self.relay is not None:
             self.speaker.on_played = self._on_played
             self.speaker.start()
-            rate = probe_input_rate(self.args.input_device)
+            if self.args.mic_wav:
+                self.mic = WavMic(self._on_mic_chunk, MIC_CHUNK_MS, self.args.mic_wav, self.args.mic_wav_after)
+                rate = self.mic.sample_rate
+            else:
+                rate = probe_input_rate(self.args.input_device)
+                self.mic = MicReader(
+                    self._on_mic_chunk,
+                    chunk_samples=int(rate * MIC_CHUNK_MS / 1000),
+                    device=self.args.input_device, sample_rate=rate)
             self.relay.mic_rate = rate
-            self.dsp = VoiceProcessor(rate, SAMPLE_RATE, aec=self.aec_on, ns=self.ns_on)
-            self.mic = MicReader(
-                self._on_mic_chunk,
-                chunk_samples=int(rate * MIC_CHUNK_MS / 1000),
-                device=self.args.input_device, sample_rate=rate)
+            self.dsp = VoiceProcessor(rate, SAMPLE_RATE, aec=self.aec_on, ns=self.ns_on, agc=self.agc_on)
             self.mic.start()
             print(f"  mic: {self.mic.name} @ {self.mic.sample_rate} Hz, "
                   f"{MIC_CHUNK_MS} ms chunks, echo cancellation {'on' if self.aec_on else 'off'}, "
-                  f"noise suppression {'on' if self.ns_on else 'off'}")
+                  f"noise suppression {'on' if self.ns_on else 'off'}, "
+                  f"automatic volume {'on' if self.agc_on else 'off'}")
 
     def _on_played(self, block: np.ndarray):
         """Speaker thread: what was just played, for the echo canceller."""
@@ -831,13 +839,21 @@ class ConferenceApp:
                 codec.interpolate = self._smooth_for(remote)
                 # Audio is the master clock when there is any; otherwise the
                 # codes play out at their capture cadence (bundles included).
-                audio = remote.av_sync.playhead_t_ms()
+                audio = face = remote.av_sync.playhead_t_ms()
+                translated = remote.voice_translated and audio is not None
+                if translated:
+                    # The lips follow the translated voice; the rest of the face follows it smoothly.
+                    face = remote.av_sync.face_playhead_t_ms(codec.code.t_ms if codec.code is not None else None)
+                else:
+                    remote.av_sync.face_follows_audio()
                 video = codec.playout.playhead_t_ms() if audio is None else None
-                aim, slack = render_aim(audio, video, remote.render_ms,
+                aim, slack = render_aim(face, video, remote.render_ms,
                                         codec.playout.frame_ms, AV_SYNC_SLACK_MS)
                 try:
                     frame = codec.frame_for(aim, slack, only_if_changed=True, now=now,
-                                            cam_off=remote.cam_off, voice=remote.voice_now.value())
+                                            cam_off=remote.cam_off, voice=remote.voice_now.value(),
+                                            mouth_t_ms=audio + remote.render_ms if translated else None,
+                                            translated=translated)
                 except Exception as exc:
                     log.warning("[%s] render failed: %s", remote.name, exc)
                     continue
@@ -860,7 +876,7 @@ class ConferenceApp:
                                     remote.render_ms)
                 # Read again now the frame is on screen: this is the error a
                 # viewer sees, not the one we aimed for.
-                shown = remote.av_sync.playhead_t_ms()
+                shown = face if translated else remote.av_sync.playhead_t_ms()
                 if shown is not None and code is not None and following:
                     remote.sync_drift_ms = P.diff_t_ms(code.t_ms, int(shown))
             # Your own avatar takes a turn only after everyone else's: on a GPU
@@ -1436,7 +1452,8 @@ class ConferenceApp:
         if old is not None:
             old.close()
         self.relay.set_mic_rate(rate)
-        self.dsp = VoiceProcessor(rate, SAMPLE_RATE, aec=self.aec_on, ns=self.ns_on)   # a new echo path
+        self.dsp = VoiceProcessor(rate, SAMPLE_RATE, aec=self.aec_on, ns=self.ns_on,
+                                  agc=self.agc_on)      # a new echo path
         self.mic = mic
         mic.start()
         self.args.input_device = device
@@ -1482,7 +1499,10 @@ class ConferenceApp:
                          hint="Stops the others hearing themselves through your speakers. "
                               "You can turn it off when you wear headphones.", section="Audio"),
                        F("noise_suppression", "Noise suppression", "check", self.ns_on,
-                         hint="Turns down steady background noise like fans and hum.", section="Audio")]
+                         hint="Turns down steady background noise like fans and hum.", section="Audio"),
+                       F("agc", "Automatic microphone volume", "check", self.agc_on,
+                         hint="Makes a quiet microphone loud enough, for the others and for the translation.",
+                         section="Audio")]
         else:
             fields.append(F("audio_note", "Audio is off in this call (start it with -Audio or -Relay).", "note",
                             section="Audio"))
@@ -1528,15 +1548,17 @@ class ConferenceApp:
             self.set_speaker(value)
         elif key == "test_sound":
             self._chime("test", force=True)
-        elif key in ("aec", "noise_suppression"):
+        elif key in ("aec", "noise_suppression", "agc"):
             on = bool(value)
             if key == "aec":
                 self.aec_on = on
+            elif key == "agc":
+                self.agc_on = on
             else:
                 self.ns_on = on
             dsp = self.dsp
             if dsp is not None:
-                dsp.aec, dsp.ns = self.aec_on, self.ns_on   # read at the next 10 ms hop
+                dsp.aec, dsp.ns, dsp.agc = self.aec_on, self.ns_on, self.agc_on   # read at the next chunk
             self._pending_prefs[key] = on
         elif key == "expressiveness":
             self.shaper.gain = float(value) / 100.0
@@ -2461,6 +2483,8 @@ def parse_args(argv=None):
                    help="Echo cancellation on the mic (default: the saved setting, else on)")
     g.add_argument("--noise-suppression", action=argparse.BooleanOptionalAction, default=None,
                    help="Noise suppression on the mic (default: the saved setting, else on)")
+    g.add_argument("--agc", action=argparse.BooleanOptionalAction, default=None,
+                   help="Automatic microphone volume (default: on, or your last choice)")
     g.add_argument("--relay", "--translate-server", default=None, metavar="URL",
                    help="Relay server's conference endpoint; all voice goes through it, "
                         "translated or passed on untouched. For the GPU server, open an "
@@ -2480,6 +2504,11 @@ def parse_args(argv=None):
     g.add_argument("--input-device", type=int, default=None)
     g.add_argument("--output-device", type=int, default=None)
     g.add_argument("--list-devices", action="store_true")
+    g.add_argument("--mic-wav", default=None, metavar="FILE",
+                   help="Speak a WAV file instead of the microphone (tests, demos)")
+    g.add_argument("--mic-wav-after", type=float, default=0.0, metavar="S", help="Silence before --mic-wav starts")
+    g.add_argument("--speaker-wav", default=None, metavar="FILE",
+                   help="Write what you would hear to a WAV file instead of playing it")
 
     g = p.add_argument_group("translation (done by the server, per listener)")
     g.add_argument("--speaks", default=None, metavar="LANG", type=_lang_code,

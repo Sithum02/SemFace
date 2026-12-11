@@ -171,13 +171,15 @@ Start-up loads and warms every model (about 1–2 min) and then logs `engine rea
 
 **Models (10 Dec).** `--tts-model` defaults to Qwen3-TTS-1.7B: on 120 FLEURS sentences per language it beats 0.6B on UTMOS (3.59/3.53/3.10 vs 3.21/3.49/3.00, en/es/fr) and on WER in en and fr, for +40 ms first audio. It needs a GPU of its own to stay under real time (RTF ~1.0 on a GPU shared with training). `--mt-model` takes a Hub name or a fine-tuned folder; a folder gets its own CTranslate2 copy, named after the folder and its weights, so a retrained model is converted again. `--mt-compute-type float16` keeps the MT in fp16 instead of int8 weights.
 
-**Delay, listening and clauses (defaults since 11 Dec).** `--delay 4 --keep-up-margin 0.3 --asr-step 0.3 --pause 0.5 --max-unit 3 --asr-silence silero --asr-agree 3 --asr-prompt-chars 0 --asr-idle-keep 2`. Measured with the real models on the deployment layout (TTS alone on an RTX 6000; ASR, MT and mouth on another GPU; `paper/results/07_speech.md` 7.12-7.14):
+**Delay, listening and clauses (defaults since 11 Dec).** `--delay 6 --keep-up-margin 0.3 --asr-step 0.3 --pause 0.5 --max-unit 3 --asr-silence silero --asr-agree 3 --asr-prompt-chars 0 --asr-idle-keep 2`. Measured with the real models on the deployment layout (TTS alone on an RTX 6000; ASR, MT and mouth on another GPU; `paper/results/07_speech.md` 7.12-7.14):
 
 - A listener hears a clause **~6.4 s (p50) after its first word** (en to es; es to en 7.1 s), that is about 3 s after its last one. Most of it is the clause itself. Shorter clauses (`--max-unit 2`) save ~0.9 s and cost ~2.3 BLEU; longer ones (5) add ~0.5 s for ~1.1 BLEU.
 - Live word error rate: 6.8 / 5.4 / 11.6 % (en / es / fr, 215 unseen FLEURS sentences each), against 5.4 / 3.7 / 9.3 % for Whisper on whole sentences.
 - If `underruns` appear in `units.jsonl` (a slower or shared TTS GPU), raise `--keep-up-margin` or D.
 
 **Our translator.** The relay uses `weights/mt/nllb13_kd` (NLLB-1.3B, fine-tuned and distilled by us) if that folder exists, else `facebook/nllb-200-distilled-1.3B`. It is 5 GB, so it is not in git; on the server it is a link: `mkdir -p weights/mt && ln -sfn ~/semface/outputs/audio/mt_ft/nllb13_kd/best weights/mt/nllb13_kd`.
+
+**For a call, use the script:** `bash ~/semface/tools/relay_call.sh start` (about a minute; `stop` after the call, `status` any time). It pauses our own training, puts the voice on the least busy GPU and the rest on the next, and resumes the training on `stop`. `tools\call_host.ps1 -Relay` on the laptop runs both by itself.
 
 ## 9. Reaching the relay from the laptop
 
