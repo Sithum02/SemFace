@@ -42,7 +42,8 @@ class TTSState:
 def _make_asr(config: ServerConfig):
     if config.fake_models:
         return backends.EnergyASR()
-    return backends.WhisperBackend(config.asr_model, config.asr_device, config.asr_compute_type, config.asr_beam)
+    return backends.WhisperBackend(config.asr_model, config.asr_device, config.asr_compute_type, config.asr_beam,
+                                   config.asr_lid_model if config.asr_lid_sure else "")
 
 
 def _make_mt(config: ServerConfig):

@@ -31,7 +31,7 @@ for line in sys.stdin:
     g, u, f = (int(x) for x in line.split(","))
     util[g], free[g] = util.get(g, 0) + u / 3, f
 print("GPU use by others:", "  ".join(f"{g}: {u:.0f} %" for g, u in util.items()), file=sys.stderr)
-NEED = VOICE, MT, ASR = 8800, 4600, 2000                     # MiB, measured 11 Dec (the voice: 8600 while loading, then 7500)
+NEED = VOICE, MT, ASR = 8800, 4600, 4000                     # MiB, measured 11 Dec (the voice: 8600 while loading, then 7500; listening 2000 + 1900 for the language identifier, 12 Dec)
 best = None
 for voice, mt, asr in itertools.product(util, repeat=3):
     if any(sum(n for g, n in zip((voice, mt, asr), NEED) if g == k) > free[k] - 200 for k in util):

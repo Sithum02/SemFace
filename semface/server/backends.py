@@ -33,7 +33,7 @@ TTS_SAMPLE_RATE = 24_000
 
 class WhisperBackend:
     def __init__(self, model: str = "large-v3-turbo", device: str = "cuda:0", compute_type: str = "int8_float16",
-                 beam_size: int = 1):
+                 beam_size: int = 1, lid_model: str = ""):
         from semface.speech.asr import WhisperASR
         from semface.speech.config import ASRConfig
 
@@ -41,17 +41,24 @@ class WhisperBackend:
         cfg = ASRConfig(model=model, device="cpu" if cpu else device, beam_size=beam_size,
                         compute_type="int8" if cpu and compute_type.endswith("float16") else compute_type)
         self.asr = WhisperASR(cfg)
+        self.lid = None
+        if lid_model:  # same device and thread as Whisper: it runs once per released clause (~50 ms, 1.9 GB)
+            from semface.speech.lid import MmsLanguageId
+
+            self.lid = MmsLanguageId(lid_model, "cpu" if cpu else device)
 
     def recognizer(self, language: str):
         from semface.speech.live.streaming_asr import WhisperWordRecognizer
 
-        return WhisperWordRecognizer(self.asr, language)
+        return WhisperWordRecognizer(self.asr, language, self.lid)
 
     def transcribe(self, audio16: np.ndarray, language: str) -> list[TimedText]:
         return self.asr.transcribe(audio16, language=language).segments
 
     def warm_up(self, language: str = "en") -> None:
         self.asr.transcribe_words(np.zeros(16_000, np.float32), language=language)
+        if self.lid is not None:
+            self.lid.probabilities(np.zeros(16_000, np.float32))
 
 
 class NllbBackend:

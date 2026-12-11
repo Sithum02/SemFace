@@ -104,6 +104,15 @@ def test_live_scheduler_late_clause_starts_when_ready_and_speeds_up():
     assert start >= 5.0 and speed > 1.0
 
 
+def test_live_scheduler_does_not_hurry_into_silence():
+    s = LiveDelayScheduler(6.0, max_speedup=1.3, min_gap_s=0.15)
+    unit = _unit(0, 1.0, 1.5, pause_after=0.5)  # half a second of speech, 1.4 s of translation
+    _, hurried, _ = s.plan(unit, "gracias", [(3.0, 1.4)], None, True)
+    _, calm, _ = s.plan(unit, "gracias", [(3.0, 1.4)], None, True, quiet_until=3.0)
+    _, spoke_on, _ = s.plan(unit, "gracias", [(3.0, 1.4)], _unit(1, 2.0, 3.0), True, quiet_until=3.0)
+    assert hurried == 1.3 and calm == 1.0 and spoke_on == 1.3
+
+
 def test_live_scheduler_waits_for_previous_clause():
     s = LiveDelayScheduler(3.0, stream_rtf=0.3)
     first = _unit(0, 1.0, 2.0)

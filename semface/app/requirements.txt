@@ -8,6 +8,7 @@ PySide6>=6.6             # lobby + call window
 sounddevice>=0.4.6       # mic and speaker
 PyOgg==0.6.14a1          # Opus for the voice path; bundles libopus on Windows
 soxr>=0.3.7              # streaming mic resampler
+psutil>=5.9              # call log (--stats-json): CPU use and battery; optional
 # Tracker and neural renderers have their own requirements:
 #   mediapipe            (semface/tracker, --tracker mediapipe, the default)
 #   torch + model deps   (semface/render, --renderer gagavatar | lam)

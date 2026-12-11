@@ -80,6 +80,10 @@ class WhisperASR:
             words.extend(_join_parts([(w.start, w.end, w.word) for w in s.words or ()], language))
         return words
 
+    def language_probabilities(self, audio: np.ndarray) -> dict[str, float]:
+        """Which language 16 kHz audio sounds like, by Whisper's own guess (one pass of its encoder)."""
+        return dict(self.model.detect_language(audio)[2])
+
     def close(self):
         del self.model
 

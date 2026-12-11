@@ -288,6 +288,9 @@ class ConferenceApp:
         self._tx_msgs = RateMeter()                  # motion messages (bundles) per stream
         self._tx_audio = RateMeter()
         self._track_ms = 0.0
+        self.frames_tracked = 0                      # camera frames tracked, and of those with a face: only those
+        self.frames_with_face = 0                    # become codes (the call log shows the share per 10 s)
+        self.track_times = deque(maxlen=300)         # ms per tracked frame, the last ~10 s (call log: p50 and p95)
         fmt = "Q" if args.no_bundle_delta else getattr(args, "bundle_format", DEFAULT_BUNDLE_FORMAT)
         self.bundler = Bundler(args.bundle, delta=not args.no_bundle_delta,
                                max_span_ms=args.bundle_max_ms, fmt=fmt)
@@ -656,10 +659,13 @@ class ConferenceApp:
                 log.exception("tracking failed on one frame")
                 payload = None
             self._track_ms = (time.perf_counter() - t0) * 1000
+            self.track_times.append(self._track_ms)
             if self._calib_frames is not None:
                 self._maybe_calibrate_on_camera()
             code = self.sender.last_code
+            self.frames_tracked += 1
             if code is not None and not code.no_face:
+                self.frames_with_face += 1
                 self._my_mouth.feed(mouth_motion(self._my_prev_blend, code.blend))
                 self._my_prev_blend = code.blend
             self.self_slot.put(("ok" if self.sender.face_present else "noface", frame))

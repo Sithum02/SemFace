@@ -24,6 +24,7 @@ os.environ.setdefault("DISABLE_SAFETENSORS_CONVERSION", "true")
 
 from .config import MTConfig
 from .languages import get_language
+from .phrases import lookup, one_sentence
 from .segments import split_sentences
 
 
@@ -43,7 +44,13 @@ class _Translator:
         only the first and silently drops the rest (found in the FLEURS evaluation, docs/04_results.md).
         """
         pieces = [split_sentences(text) for text in texts]
-        flat = self._translate([s for sentences in pieces for s in sentences], source, target)
+        sentences = [s for sentences in pieces for s in sentences]
+        # A call's short phrases come from a table: the model adds words to them (phrases.py).
+        flat = [lookup(s, source, target) for s in sentences]
+        rest = [i for i, done in enumerate(flat) if done is None]
+        if rest:
+            for i, text in zip(rest, self._translate([sentences[i] for i in rest], source, target)):
+                flat[i] = one_sentence(sentences[i], text)
         joiner = "" if target in ("zh", "ja") else " "
         out, i = [], 0
         for sentences in pieces:

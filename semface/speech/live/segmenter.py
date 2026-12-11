@@ -113,6 +113,11 @@ class ClauseSegmenter:
             out.append(self._release(len(self._pending), now, "pause", self.pause_s))
         return out
 
+    @property
+    def pending_since(self) -> float | None:
+        """Start of the words not released yet."""
+        return self._pending[0].start if self._pending else None
+
     def flush(self, now: float) -> list[SourceUnit]:
         """End of stream: whatever is pending becomes the last unit."""
         return [self._release(len(self._pending), now, "flush", 0.0)] if self._pending else []

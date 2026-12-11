@@ -61,12 +61,26 @@ class ServerConfig:
     asr_prompt_chars: int = 0  # committed text given to Whisper as context (0: none)
     asr_idle_keep_s: float = 2.0  # audio kept while nothing is heard
     asr_trim_min_s: float = 0.0  # keep a finished sentence's audio as context until the buffer is this long
+    # A clause is dropped when Whisper gives the speaker's language less than this, and thinks it is none of en/es/fr
+    # (0: never). Told to write English, Whisper writes English for whatever it hears: in the first two-laptop call
+    # (11 Dec 2026) that was mostly "Thank you." On clips of 1-4 s (FLEURS, callset), 0.1 keeps 99 % of English,
+    # Spanish and French, and stops 5 of 6 invented phrases in Tamil and Hindi speech (train/audio/call_clips.py).
+    asr_min_language: float = 0.1
+    # ...and whatever Whisper thinks, when the language identifier (semface/speech/lid.py) is at least this sure of a
+    # language the relay does not translate; asr_lid_sure_trusted once the speaker's clauses have mostly been in their
+    # language (0: no identifier). Whisper never names Sinhala, the language of most of that call besides English: in
+    # whole conversations of clips (train/audio/call_clips.py, OpenSLR 52 Sinhala, FLEURS Tamil and Hindi) this lets
+    # 16 % of other-language clauses through instead of 39 %, and keeps 99 % of sentences and 98 % of short phrases.
+    asr_lid_model: str = "facebook/mms-lid-126"
+    asr_lid_sure: float = 0.6
+    asr_lid_sure_trusted: float = 0.9
     max_unit_s: float = 3.0
     min_unit_s: float = 1.2
     hard_max_unit_s: float = 6.0
     idle_flush_s: float = 1.5  # no packet from a speaker for this long: release what they said
 
-    # voice enrolment: from the speaker's first `enrol_seconds`; a provisional voice as soon as
+    # voice enrolment: from the speaker's first `enrol_seconds` (up to four times that, until 40 % of `enrol_seconds`
+    # of speech is there); a provisional voice as soon as
     # `enrol_min_s` of speech is there, so the first clauses need not wait
     enrol_seconds: float = 15.0
     enrol_min_s: float = 3.0

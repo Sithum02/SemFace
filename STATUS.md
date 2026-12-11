@@ -35,7 +35,7 @@ The whole system works: face, voice, live translation and the app. Two laptops c
 | Speech recognition, word errors | English 6.8 %, Spanish 5.4 %, French 11.6 % |
 | Translation of live phrases, 6 directions | BLEU 27.0, chrF++ 54.4 |
 | Relay GPU memory | 12.6 GB on one GPU |
-| Tests | 604 pass, 4 skipped |
+| Tests | 655 pass, 4 skipped |
 
 Tested on 11 December:
 - **Translation server lost for 15 s:** the voice came back 2–3 s after the server did.

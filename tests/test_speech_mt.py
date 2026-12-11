@@ -62,10 +62,10 @@ def _stub_translator(config: MTConfig) -> mt.NLLBCT2Translator:
 
 def test_ct2_translator_passes_language_tokens_and_decoding_settings():
     translator = _stub_translator(MTConfig(backend="nllb-ct2", num_beams=1, batch_size=4, max_new_tokens=64))
-    assert translator.translate_batch(["Hello there. How are you?"], "en", "es") == ["HELLO THERE. HOW ARE YOU?"]
+    assert translator.translate_batch(["The cat sleeps. Who is he?"], "en", "es") == ["THE CAT SLEEPS. WHO IS HE?"]
     (call,) = translator.model.calls
     # one sentence per input to the model, each starting with the source-language token
-    assert call["source"] == [["eng_Latn", "Hello", "there.", "</s>"], ["eng_Latn", "How", "are", "you?", "</s>"]]
+    assert call["source"] == [["eng_Latn", "The", "cat", "sleeps.", "</s>"], ["eng_Latn", "Who", "is", "he?", "</s>"]]
     assert call["target_prefix"] == [["spa_Latn"], ["spa_Latn"]]
     assert (call["beam_size"], call["max_batch_size"], call["max_decoding_length"]) == (1, 4, 64)
 

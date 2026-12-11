@@ -108,6 +108,12 @@ class LocalAgreementTranscriber:
     def stream_time(self) -> float:
         return self._buf_t0 + self._buffered / self.sample_rate
 
+    @property
+    def quiet_until(self) -> float:
+        """Stream time up to which no word waits to be committed (a word just begun may not be heard yet: 0.3 s)."""
+        waiting = [h[0].start for h in self._hyps if h]
+        return min(waiting) if waiting else self.stream_time - self._since_read - 0.3
+
     def push(self, pcm: np.ndarray) -> ASRUpdate:
         """Feed mono float32 audio at `sample_rate`; returns what this made certain."""
         pcm = np.asarray(pcm, dtype=np.float32)
@@ -258,11 +264,22 @@ def silero_silence(audio: np.ndarray) -> float:
 class WhisperWordRecognizer:
     """`WordRecognizer` backed by faster-whisper (`WhisperASR.transcribe_words`)."""
 
-    def __init__(self, asr: "WhisperASR", language: str):
+    def __init__(self, asr: "WhisperASR", language: str, lid=None):
         self.asr = asr
         self.language = language
+        self.lid = lid  # a second opinion on the language (semface/speech/lid.py), or None
+        self.last_audio = np.zeros(0, np.float32)  # the audio of the last reading
+
+    def language_probabilities(self) -> dict[str, float]:
+        """Which language the last reading's audio sounds like, to Whisper."""
+        return self.asr.language_probabilities(self.last_audio) if len(self.last_audio) else {}
+
+    def language_id(self) -> dict[str, float]:
+        """The same, to the language identifier ({} without one)."""
+        return self.lid.probabilities(self.last_audio) if self.lid is not None and len(self.last_audio) else {}
 
     def __call__(self, audio: np.ndarray, start_s: float, prompt: str) -> list[Word]:
+        self.last_audio = audio
         if len(audio) == 0:
             return []
         words = self.asr.transcribe_words(audio, language=self.language, prompt=prompt or None)

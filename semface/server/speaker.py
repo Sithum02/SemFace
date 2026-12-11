@@ -21,14 +21,14 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from semface.speech.audio import condition_reference, select_reference
+from semface.speech.audio import VoiceReference, condition_reference, select_reference, without_pauses
 from semface.speech.live.segmenter import ClauseSegmenter
 from semface.speech.live.streaming_asr import LocalAgreementTranscriber, silero_silence
 from semface.speech.live.units import SourceUnit
 
 from .audio import Resampler
 from .opus import OpusDecoder
-from .protocol import SAMPLE_RATE, UpPacket, msg_voice
+from .protocol import SAMPLE_RATE, UpPacket, msg_error, msg_voice
 from .stream import TranslatedStream
 from .timeline import StreamClock, UpstreamTimeline
 
@@ -39,6 +39,8 @@ log = logging.getLogger("semface.server.speaker")
 
 ASR_RATE = 16_000
 KEEP_UNITS = 256
+TRANSLATED = ("en", "es", "fr")  # languages the relay is made for
+LANGUAGE_NOTICE_S = 20.0  # at most one "that was not English" to a speaker in this long
 
 
 class SpeakerPipeline:
@@ -54,6 +56,7 @@ class SpeakerPipeline:
         self.units: dict[int, SourceUnit] = {}  # released clauses, by id (read by the post worker too)
         self.unit_ends: dict[int, bool] = {}  # clause id -> it ends its utterance
         self.utterance = 0
+        self.quiet_until = 0.0  # nothing said after the last released clause, up to this stream time (ASR thread)
         self.closed = False
         self.last_packet_wall = 0.0
         self.packets = 0
@@ -76,9 +79,14 @@ class SpeakerPipeline:
         self.waiting: list = []  # (stream, clause) translated before the voice existed
         self._enrol_chunks: list[np.ndarray] = []
         self._enrol_samples = 0
+        self._enrol_limit_s = self.cfg.enrol_seconds  # listened to for the voice; longer if little was said in it
         self._enrol_final = False
         self._enrolling = False
         self._enrol_tried_at = 0  # enrolment samples at the last attempt
+        self._language_told = -1e9  # monotonic time of the last "that was not English" notice
+        # How often their clauses sounded like the language they chose (ASR thread). It starts above the 0.6 of
+        # "trusted": a call's first words are often a short "Hello", which the identifiers mistake most.
+        self._language_trust = 0.7
 
     # ── clocks ────────────────────────────────────────────────────────────────
 
@@ -152,7 +160,7 @@ class SpeakerPipeline:
         self._maybe_enrol()
 
     def _append(self, pcm24: np.ndarray) -> None:
-        if not self._enrol_final and self._enrol_samples < self.cfg.enrol_seconds * SAMPLE_RATE:
+        if not self._enrol_final and self._enrol_samples < self._enrol_limit_s * SAMPLE_RATE:
             self._enrol_chunks.append(pcm24)
             self._enrol_samples += pcm24.size
         if self.active and self._resampler is not None:
@@ -225,7 +233,9 @@ class SpeakerPipeline:
             return gen, [], False
         update = self._transcriber.push(np.concatenate(chunks))
         units = self._segmenter.push(update.words, self.now(), update.utterance_end)
-        return gen, units, update.utterance_end
+        waiting = self._segmenter.pending_since
+        self.quiet_until = self._transcriber.quiet_until if waiting is None else waiting
+        return gen, self._in_language(units), update.utterance_end
 
     def _job_flush(self, backend):
         gen = self._ensure_asr(backend)
@@ -236,7 +246,44 @@ class SpeakerPipeline:
         update = self._transcriber.flush()
         now = self.now()
         units = self._segmenter.push(update.words, now, True) + self._segmenter.flush(now)
-        return gen, units, True
+        return gen, self._in_language(units), True
+
+    def _in_language(self, units: list[SourceUnit]) -> list[SourceUnit]:
+        """(ASR thread) the clauses, unless what was said is in a language the relay does not translate."""
+        floor = self.cfg.asr_min_language
+        probabilities = getattr(self._transcriber.recognizer, "language_probabilities", None)
+        if not units or not floor or probabilities is None:
+            return units
+        p = probabilities()
+        heard = max(p, key=p.get, default=self.speaks)
+        theirs = p.get(self.speaks, 1.0)
+        trusted = self._language_trust > 0.6
+        # A second opinion that knows Sinhala and Tamil, heeded only when it is sure of another language.
+        language_id = getattr(self._transcriber.recognizer, "language_id", None)
+        q = language_id() if language_id is not None and self.cfg.asr_lid_sure else {}
+        other = max(q, key=q.get, default=None)
+        sure = self.cfg.asr_lid_sure_trusted if trusted else self.cfg.asr_lid_sure
+        vetoed = other is not None and other not in TRANSLATED and q[other] >= sure
+        # Someone who has been speaking it is given the benefit of the doubt: a short phrase is easy to mistake.
+        doubt = trusted and p.get(heard, 0.0) < 0.5
+        self._language_trust += 0.3 * ((theirs >= 0.5 and not vetoed) - self._language_trust)
+        if not vetoed and (theirs >= floor or heard in TRANSLATED or doubt):
+            return units
+        if vetoed:
+            heard = f"{other}, {q[other]:.2f} to the identifier"
+        log.info("%s/%s: not %s (%.2f; sounds like %s): %s", self.room, self.peer_id, self.speaks,
+                 p.get(self.speaks, 0.0), heard, " / ".join(u.text for u in units))
+        self._to_loop(self._tell_language)
+        return []
+
+    def _tell_language(self) -> None:
+        now = time.monotonic()
+        peer = self.hub.rooms.get(self.room, {}).get(self.peer_id)
+        if peer is None or now - self._language_told < LANGUAGE_NOTICE_S:
+            return
+        self._language_told = now
+        name = {"en": "English", "es": "Spanish", "fr": "French"}.get(self.speaks, self.speaks)
+        peer.link.send_json(msg_error("language", f"That did not sound like {name}, so it was not translated"))
 
     def _on_units(self, units: list[SourceUnit], utterance_end: bool) -> None:
         for unit in units:
@@ -289,7 +336,7 @@ class SpeakerPipeline:
         if not self.active or self._enrolling or self._enrol_final or self.closed:
             return
         sr = SAMPLE_RATE
-        full = self._enrol_samples >= self.cfg.enrol_seconds * sr
+        full = self._enrol_samples >= self._enrol_limit_s * sr
         grown = self._enrol_samples - self._enrol_tried_at >= 1.0 * sr
         provisional = (self.voice is None and released and grown
                        and self._enrol_samples >= self.cfg.enrol_min_s * sr)
@@ -302,8 +349,11 @@ class SpeakerPipeline:
 
         def job(backend):
             wav16 = Resampler(SAMPLE_RATE, ASR_RATE)(wav24)
-            segments = backend.transcribe(wav16, language)
-            ref = select_reference(wav24, SAMPLE_RATE, segments, self.cfg.enrol_min_s, self.cfg.reference_max_s)
+            if self.cfg.tts_mode == "xvector" and not self.cfg.fake_models:  # needs no transcript
+                ref = without_pauses(VoiceReference(wav24, SAMPLE_RATE, ""), wav16, 1.0, self.cfg.reference_max_s)
+            else:
+                segments = backend.transcribe(wav16, language)
+                ref = select_reference(wav24, SAMPLE_RATE, segments, self.cfg.enrol_min_s, self.cfg.reference_max_s)
             return condition_reference(ref) if self.cfg.condition_reference else ref
 
         future = self.engine.asr.submit(job)
@@ -317,9 +367,14 @@ class SpeakerPipeline:
             log.info("%s: no voice reference yet (%s)", self.peer_id, future.exception())
             if final:  # not enough speech in the first window: try the next one
                 self._enrol_chunks, self._enrol_samples, self._enrol_tried_at = [], 0, 0
+                self._enrol_limit_s = self.cfg.enrol_seconds
             return
         self.voice = future.result()
         self.voice_version += 1
+        if final and self.voice.duration < 0.4 * self.cfg.enrol_seconds and self._enrol_limit_s < 4 * self.cfg.enrol_seconds:
+            # Someone who said little at first (11 Dec: 3 s in the first 15) would keep a poor voice all call long.
+            final = False
+            self._enrol_limit_s += self.cfg.enrol_seconds
         if final:
             self._enrol_final = True
             self._enrol_chunks = []

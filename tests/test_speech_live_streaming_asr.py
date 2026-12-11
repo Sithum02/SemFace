@@ -235,3 +235,15 @@ def test_sentence_audio_stays_as_context_until_the_buffer_is_long_enough():
 if __name__ == "__main__":
     import pytest
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def test_quiet_until_stops_at_the_first_word_not_yet_committed():
+    words, wav = _scene()
+    t = LocalAgreementTranscriber(ScriptedRecognizer(words), step_s=1.0)
+    spoken_until = words[-3].end  # the end of the first sentences
+    for i in range(0, int((spoken_until + 2.5) * SR), 320):
+        t.push(wav[i : i + 320])
+    assert spoken_until < t.quiet_until <= t.stream_time  # a pause: quiet almost up to now
+    for i in range(int((spoken_until + 2.5) * SR) // 320 * 320, int((words[-2].end + 0.9) * SR), 320):
+        t.push(wav[i : i + 320])
+    assert t.quiet_until <= words[-2].end  # "Thank you" has begun, so no further than that

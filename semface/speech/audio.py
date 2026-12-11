@@ -88,6 +88,24 @@ def select_reference(
     return VoiceReference(wav=clip, sample_rate=sample_rate, text=text)
 
 
+def without_pauses(ref: VoiceReference, wav16: np.ndarray, min_seconds: float = 2.0, max_seconds: float = 10.0) -> VoiceReference:
+    """Only the speech of a reference (Silero's, found in `wav16`, the same clip at 16 kHz), `max_seconds` at most.
+
+    For voice models that take no transcript (Qwen3-TTS's x-vector mode): the cuts break its match with the audio.
+    `select_reference` goes by Whisper's segments, which reach over silence and past the end of the clip: its "10 s"
+    could hold 3 s of voice, or none, and it found nothing at all in short phrases (11 Dec 2026).
+    """
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    spans = get_speech_timestamps(wav16, VadOptions(min_silence_duration_ms=200, speech_pad_ms=100))
+    k = ref.sample_rate / 16_000
+    parts = [ref.wav[int(s["start"] * k): int(s["end"] * k)] for s in spans]
+    wav = np.concatenate(parts)[: int(max_seconds * ref.sample_rate)] if parts else ref.wav[:0]
+    if len(wav) < min_seconds * ref.sample_rate:
+        raise ValueError(f"only {len(wav) / ref.sample_rate:.1f}s of speech for a voice reference")
+    return VoiceReference(wav=wav, sample_rate=ref.sample_rate, text=ref.text)
+
+
 def condition_reference(
     ref: VoiceReference,
     target_dbfs: float = -20.0,

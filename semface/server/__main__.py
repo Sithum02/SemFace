@@ -45,6 +45,8 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--asr-model", default=d.asr_model)
     g.add_argument("--asr-device", default=d.asr_device)
     g.add_argument("--asr-beam", type=int, default=d.asr_beam)
+    g.add_argument("--asr-lid-sure", type=float, default=d.asr_lid_sure,
+                   help="veto a clause the language identifier is this sure is another language (0: no identifier)")
     g.add_argument("--mt-model", default=d.mt_model, help="NLLB Hub name or fine-tuned model folder")
     g.add_argument("--mt-device", default=d.mt_device, help='"cuda:N" (CTranslate2, --mt-compute-type) or "cpu" (int8)')
     g.add_argument("--mt-compute-type", default=d.mt_compute_type, choices=["int8_float16", "float16"])
@@ -79,7 +81,8 @@ def config_from_args(args: argparse.Namespace) -> ServerConfig:
         asr_agree=args.asr_agree, asr_trim_min_s=args.asr_trim_min,
         asr_prompt_chars=args.asr_prompt_chars, asr_idle_keep_s=args.asr_idle_keep,
         max_lateness_s=args.max_lateness, fake_models=args.fake_models, asr_model=args.asr_model,
-        asr_device=args.asr_device, asr_beam=args.asr_beam, mt_model=args.mt_model, mt_device=args.mt_device,
+        asr_device=args.asr_device, asr_beam=args.asr_beam, asr_lid_sure=args.asr_lid_sure,
+        mt_model=args.mt_model, mt_device=args.mt_device,
         mt_compute_type=args.mt_compute_type, mt_beam=args.mt_beam, tts_model=args.tts_model,
         tts_devices=tuple(args.tts_devices), tts_dtype=args.tts_dtype, tts_fp16_talker=not args.no_tts_fp16_talker,
         tts_mode=args.tts_mode,

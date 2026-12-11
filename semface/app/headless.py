@@ -45,6 +45,8 @@ from semface.code.bundle import SACK_WIRE_BYTES, UDP_IPV4_HEADERS, datachannel_w
 
 log = logging.getLogger("headless")
 
+TIMELINE_S = 10.0
+
 
 @dataclass
 class Snapshot:
@@ -120,6 +122,19 @@ class HeadlessRunner:
         self.saver = FrameSaver(args.frames_out, args.save_every) if args.frames_out else None
         self._started = time.perf_counter()
         self._prev: dict[str, Snapshot] = {}
+        # Every TIMELINE_S, what each peer's numbers were and whether your camera, face and mic were there: a low
+        # average alone does not say if the laptop was slow or you were out of view (first two-laptop call, 11 Dec).
+        self._timeline: list[dict] = []
+        self._row_at: dict[str, tuple[float, Snapshot]] = {}
+        self._you = {"ticks": 0, "camera_off": 0, "no_face": 0, "muted": 0}
+        self._frames_at = (0, 0)                     # app.frames_tracked, frames_with_face at the last timeline row
+        try:
+            import psutil
+            self._me = psutil.Process()
+            psutil.cpu_percent()                     # starts both CPU counters
+            self._me.cpu_percent()
+        except Exception:
+            self._me = None
         self._quiet = False
         self._lock = threading.Lock()
         app.frame_hook = self._on_frame
@@ -168,6 +183,10 @@ class HeadlessRunner:
     def _tick(self) -> None:
         """Open windows that are due, print one line per peer."""
         now = time.perf_counter()
+        if self.app.remotes:
+            self._you["ticks"] += 1
+            for k, v in self._state().items():
+                self._you[k] += v
         for remote in list(self.app.remotes.values()):
             peer = self.app.peers.get(remote.peer_id)
             with self._lock:
@@ -185,6 +204,7 @@ class HeadlessRunner:
                 if w.last is not None and snap.rx_codes < w.last.rx_codes:
                     w.start = snap                      # they reconnected, and the counters began again
                 w.last = snap
+            self._note(remote, snap)
             prev = self._prev.get(remote.name)
             self._prev[remote.name] = snap
             if prev is not None and not self._quiet:
@@ -195,6 +215,57 @@ class HeadlessRunner:
                 if w.start is None and self.app.self_codec.ready:
                     w.start = self._self_snapshot()
             w.last = self._self_snapshot()
+
+    def _state(self) -> dict:
+        app = self.app
+        off = bool(getattr(app, "cam_paused", False))
+        sender = getattr(app, "sender", None)
+        return {"camera_off": off, "muted": bool(getattr(app, "mic_muted", False)),
+                "no_face": sender is not None and not off and not getattr(sender, "face_present", True)}
+
+    def _note(self, remote, snap: Snapshot) -> None:
+        """One row of the call's timeline, every TIMELINE_S for each peer."""
+        at, before = self._row_at.get(remote.name, (0.0, None))
+        if before is not None and snap.t - at < TIMELINE_S:
+            return
+        self._row_at[remote.name] = (snap.t, snap)
+        if before is None or snap.rx_codes < before.rx_codes:
+            return
+        r = rates(before, snap)
+        lat = remote.latency_median()
+        self._timeline.append({
+            "s": round(snap.t - self._started), "peer": remote.name, "tx_codes": r["tx_codes_per_s"],
+            "rx_codes": r["rx_codes_per_s"], "drawn": r["render_fps"], "skipped": r["skipped"], "lost": r["lost"],
+            "latency_ms": None if lat is None else round(lat), "track_ms": round(getattr(self.app, "_track_ms", 0.0), 1),
+            **self._machine(), **{k: v for k, v in self._state().items() if v}})
+
+    def _machine(self) -> dict:
+        """What can hold the codes we send below 30 a second while camera, face and mic are all on (first two-laptop
+        call, 11 Dec: 19 a second, where this laptop sends 30 from a video for 15 minutes): the frames the camera
+        delivered, the share with a face found, slow tracking (p95 over ~10 s), the whole laptop's CPU (other
+        programs) against ours, and battery power."""
+        out = {}
+        fps = getattr(getattr(self.app, "source", None), "delivered_fps", None)
+        if isinstance(fps, (int, float)):
+            out["camera_fps"] = round(fps, 1)
+        times = list(getattr(self.app, "track_times", ()))
+        if times:
+            out["track_ms_p95"] = round(float(np.percentile(times, 95)), 1)
+        seen = (getattr(self.app, "frames_tracked", 0), getattr(self.app, "frames_with_face", 0))
+        before, self._frames_at = self._frames_at, seen
+        if seen[0] > before[0]:
+            out["face_found"] = round((seen[1] - before[1]) / (seen[0] - before[0]), 3)
+        try:
+            import psutil
+            out["cpu_all"] = round(psutil.cpu_percent())   # the whole laptop's, since the last row: other programs too
+            if self._me is not None:
+                out["cpu_ours"] = round(self._me.cpu_percent() / (psutil.cpu_count() or 1))
+            battery = psutil.sensors_battery()
+            if battery is not None and not battery.power_plugged:
+                out["on_battery"] = True
+        except Exception:
+            pass
+        return out
 
     # main-thread loop
 
@@ -278,6 +349,12 @@ class HeadlessRunner:
             entry["latency_ms"] = _dist(w.latency_ms)
             entry["render_ms"] = _dist(w.render_ms)
             out["peers"][name] = entry
+        n = max(1, self._you["ticks"])
+        out["your_time_share"] = {k: round(v / n, 3) for k, v in self._you.items() if k != "ticks"}
+        tracked = getattr(self.app, "frames_tracked", 0)
+        if tracked:
+            out["your_time_share"]["face_found_frames"] = round(getattr(self.app, "frames_with_face", 0) / tracked, 3)
+        out["timeline"] = self._timeline
         return out
 
 

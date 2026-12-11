@@ -57,12 +57,14 @@ class LiveDelayScheduler(ConstantDelayScheduler):
     keep_up_margin_s: float = 0.0
 
     def plan(self, unit: SourceUnit, translation: str, chunks: list[tuple[float, float]],
-             next_source: SourceUnit | None, finished: bool) -> tuple[float, float, float]:
-        """(start, speed-up, deadline) on the stream timeline; `chunks` = (time generated, seconds) so far."""
+             next_source: SourceUnit | None, finished: bool, quiet_until: float = 0.0) -> tuple[float, float, float]:
+        """(start, speed-up, deadline) on the stream timeline; `chunks` = (time generated, seconds) so far, and
+        `quiet_until` = the speaker is known to have said nothing more up to there: the voice may run on into it."""
         probe = TranslatedUnit(unit, translation, np.zeros(0, np.float32), SAMPLE_RATE, chunks[0][0],
                                chunk_ready=[c[0] for c in chunks], chunk_seconds=[c[1] for c in chunks])
         start = self.earliest_start(probe)
-        free_until = next_source.src_start if next_source is not None else unit.src_end + unit.pause_after
+        free_until = (next_source.src_start if next_source is not None
+                      else max(unit.src_end + unit.pause_after, quiet_until))
         deadline = max(free_until, unit.src_end) + self.delay_s - self.min_gap_s
         generated = sum(c[1] for c in chunks)
         if finished:  # all of it exists: its length is known and nothing can underrun
@@ -249,7 +251,8 @@ class TranslatedStream:
             following = None  # not known yet
         chunks = list(zip(clause.chunk_ready, clause.chunk_seconds))
         finished = clause.finished or not self.engine.tts_streaming
-        start, speedup, deadline = self.scheduler.plan(unit, clause.text, chunks, following, finished)
+        start, speedup, deadline = self.scheduler.plan(unit, clause.text, chunks, following, finished,
+                                                          sp.quiet_until)
         if not finished and start > now + self.COMMIT_MARGIN_S:
             clause.planned = start  # wait: later pieces sharpen the plan; check again near the start
             delay = max(0.01, start - self.COMMIT_MARGIN_S - now)
