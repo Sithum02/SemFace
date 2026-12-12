@@ -74,6 +74,13 @@ class ServerConfig:
     asr_lid_model: str = "facebook/mms-lid-126"
     asr_lid_sure: float = 0.6
     asr_lid_sure_trusted: float = 0.9
+    # What such a clause becomes. True: the listeners hear the speaker's own voice for it, on the same delay as the
+    # translations (two Sinhala speakers in an English-Spanish call understand each other; 12 Dec). False: dropped.
+    other_language_original: bool = True
+    # A clause that both Whisper and the identifier give at least this to another language the relay translates (a
+    # Spanish speaker speaking English) reaches listeners of that language as said. On 1,278 clips of 1-4 s in
+    # English, Spanish and French, 0.5 never mistook one for another, and found 92 % of sentences, 57 % of phrases.
+    asr_switch_sure: float = 0.5
     max_unit_s: float = 3.0
     min_unit_s: float = 1.2
     hard_max_unit_s: float = 6.0

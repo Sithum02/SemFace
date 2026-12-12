@@ -43,6 +43,9 @@ class SourceUnit:
     # translation run on into it instead of speeding it up.
     pause_after: float = 0.0
     words: list[Word] = field(default_factory=list)
+    # Set when it was not said in the speaker's chosen language: the language it was heard in ("si", or "en" for a
+    # Spanish speaker who spoke English). The relay then plays the speaker's own voice to whoever it suits.
+    spoken: str = ""
 
     @property
     def duration(self) -> float:

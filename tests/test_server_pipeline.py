@@ -129,6 +129,86 @@ def test_translated_stream_end_to_end():
           f"clause start delays {np.round(start_delays, 2).tolist()} s")
 
 
+def _harmonic_ratio(pcm):
+    """Energy at 420 Hz against 140 Hz: the stand-in speech is a 140 Hz square wave (odd harmonics), the stand-in
+    TTS a sine."""
+    spec = np.abs(np.fft.rfft(pcm * np.hanning(pcm.size)))
+    f = np.fft.rfftfreq(pcm.size, 1 / SR)
+    band = lambda hz: spec[(f > hz - 15) & (f < hz + 15)].sum()  # noqa: E731
+    return band(420) / (band(140) + 1e-9)
+
+
+def test_other_language_reaches_listeners_as_said(monkeypatch):
+    """Sinhala to a Spanish listener, and English from a Spanish speaker to an English one: their own voice, on the
+    translated stream's delay, captioned with the language; a French listener still gets the translation."""
+    if opus.peek_available() is not None:
+        print("skipped: no libopus")
+        return
+    from semface.server import backends
+
+    heard = {"lang": "si"}
+
+    class Heard:  # the stand-in recogniser, with both language guesses saying heard["lang"]
+        def __init__(self, asr, language):
+            self.asr, self.language = asr, language
+
+        def __call__(self, audio, start_s, prompt):
+            return self.asr._words(np.asarray(audio, np.float32), start_s)
+
+        def language_probabilities(self):
+            return {heard["lang"]: 0.9, self.language: 0.02}
+
+        language_id = language_probabilities
+
+    recognizer = lambda self, language: Heard(self, language)  # noqa: E731
+    monkeypatch.setattr(backends.EnergyASR, "recognizer", recognizer)
+    delay = 1.5
+    cfg = ServerConfig(fake_models=True, fake_rtf=0.1, log_dir=None, delay_s=delay, asr_step_s=0.3, pause_s=0.5,
+                       max_unit_s=2.0, min_unit_s=0.6, enrol_min_s=1.0, enrol_seconds=4.0, idle_flush_s=0.6)
+    engine = Engine.build(cfg, warm_up=False)
+    wav = _speech([(0.3, 1.9), (2.7, 4.3)], 5.0)
+
+    async def scenario(speaks, hears):
+        hub = Hub(engine, asyncio.get_running_loop())
+        hub.start()
+        links = {h: RecordingLink() for h in hears}
+        speaker = hub.join("room", "spk", "Speaker", speaks, None, RecordingLink())
+        for h, link in links.items():
+            hub.join("room", f"lis-{h}", h, "fr" if h != "fr" else "en", h, link)
+        enc = opus.OpusEncoder()
+        t_start = time.monotonic()
+        for k in range(wav.size // 480):
+            hub.on_binary(speaker, pack_up(k, (T0 + 20 * k) % 2**32, enc.encode(wav[k * 480:(k + 1) * 480])))
+            await asyncio.sleep(max(0.0, t_start + (k + 1) * 0.02 - time.monotonic()))
+        await asyncio.sleep(delay + 4.0)
+        await hub.close()
+        return links
+
+    def heard_by(link):
+        voices = [unpack_down(d) for _, k, d in link.items if k == "bin" and d[:1] == b"V"]
+        captions = [m["target_text"] for _, k, m in link.items if k == "json" and m["type"] == "text"]
+        dec = opus.OpusDecoder()
+        pcm = np.concatenate([dec.decode(v.payload) for v in voices]) if voices else np.zeros(0, np.float32)
+        return voices, captions, pcm
+
+    try:
+        sinhala = asyncio.run(scenario("en", ["es"]))
+        heard["lang"] = "en"
+        english = asyncio.run(scenario("es", ["en", "fr"]))
+    finally:
+        engine.stop()
+    for link, name in ((sinhala["es"], "(Sinhala)"), (english["en"], "(English)")):
+        voices, captions, pcm = heard_by(link)
+        assert voices and all(v.translated for v in voices)        # in the translated stream, on its delay
+        assert captions and all(set(c.split()) == {name} for c in captions), captions
+        assert _harmonic_ratio(pcm) > 0.1, _harmonic_ratio(pcm)    # the speaker's own (square-wave) voice
+        rel = sorted(diff_t_ms(v.t_ms, T0) / 1000 for v in voices)
+        assert -0.35 <= rel[0] <= 1.0                               # stamped with the speech's own time
+    voices, captions, pcm = heard_by(english["fr"])
+    assert voices and captions and all(c.startswith("[fr]") for c in captions)
+    assert _harmonic_ratio(pcm) < 0.05                              # the stand-in voice: translated
+
+
 if __name__ == "__main__":
     test_translated_stream_end_to_end()
     print("ok   test_translated_stream_end_to_end")

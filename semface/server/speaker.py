@@ -4,6 +4,11 @@
     LocalAgreement-2 streaming Whisper + clause segmenter (semface.speech.live) ─► clause released
     ─► MT worker: into every language this speaker's listeners hear ─► TranslatedStream per language
 
+A clause not in the speaker's chosen language (Sinhala in an English-Spanish call; ServerConfig.asr_min_language
+and asr_lid_*) is not translated: its listeners hear the speaker's own voice for it, cut from the last RECENT_S of
+audio and played in the translated stream at the same delay (ServerConfig.other_language_original). So does a clause
+in another language the relay translates, for the listeners of that language (asr_switch_sure: English to English).
+
 Voice enrolment, following semface.speech.live.run: the reference is cut from the speaker's first
 `enrol_seconds` (15 s) of audio, transcribed and passed to select_reference (3-10 s of clean speech).
 A provisional voice is made as soon as there are `enrol_min_s` of speech, so the first clauses need not
@@ -14,9 +19,11 @@ Only one ASR job per speaker is in flight at a time, so the transcriber needs no
 """
 from __future__ import annotations
 
+import dataclasses
 import logging
 import threading
 import time
+from collections import deque
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -41,6 +48,9 @@ ASR_RATE = 16_000
 KEEP_UNITS = 256
 TRANSLATED = ("en", "es", "fr")  # languages the relay is made for
 LANGUAGE_NOTICE_S = 20.0  # at most one "that was not English" to a speaker in this long
+LANGUAGE_NAMES = {"en": "English", "es": "Spanish", "fr": "French", "si": "Sinhala", "ta": "Tamil", "hi": "Hindi"}
+RECENT_S = 30.0  # the speaker's own audio kept, for clauses passed on as said
+ORIGINAL_PAD_S = 0.3  # around a clause passed on as said: word times are loose for speech Whisper does not know
 
 
 class SpeakerPipeline:
@@ -60,6 +70,9 @@ class SpeakerPipeline:
         self.closed = False
         self.last_packet_wall = 0.0
         self.packets = 0
+        self._recent: deque[np.ndarray] = deque()  # the last RECENT_S of 24 kHz audio, on the stream timeline
+        self._recent_first = 0  # stream sample of its first sample
+        self._recent_n = 0
         # ASR (state below the line is touched only inside ASR jobs)
         self._lock = threading.Lock()
         self._pending16: list[np.ndarray] = []
@@ -160,6 +173,12 @@ class SpeakerPipeline:
         self._maybe_enrol()
 
     def _append(self, pcm24: np.ndarray) -> None:
+        self._recent.append(pcm24)
+        self._recent_n += pcm24.size
+        while self._recent_n - self._recent[0].size >= RECENT_S * SAMPLE_RATE:
+            old = self._recent.popleft()
+            self._recent_n -= old.size
+            self._recent_first += old.size
         if not self._enrol_final and self._enrol_samples < self._enrol_limit_s * SAMPLE_RATE:
             self._enrol_chunks.append(pcm24)
             self._enrol_samples += pcm24.size
@@ -268,13 +287,24 @@ class SpeakerPipeline:
         doubt = trusted and p.get(heard, 0.0) < 0.5
         self._language_trust += 0.3 * ((theirs >= 0.5 and not vetoed) - self._language_trust)
         if not vetoed and (theirs >= floor or heard in TRANSLATED or doubt):
+            switch = self.cfg.asr_switch_sure
+            if (switch and heard in TRANSLATED and heard != self.speaks and p.get(heard, 0.0) >= switch
+                    and q.get(heard, 0.0) >= switch):  # said in a language some listeners may hear as it is
+                log.info("%s/%s: said in %s, not %s (%.2f, %.2f to the identifier): %s", self.room, self.peer_id,
+                         heard, self.speaks, p[heard], q[heard], " / ".join(u.text for u in units))
+                for u in units:
+                    u.spoken = heard
             return units
-        if vetoed:
-            heard = f"{other}, {q[other]:.2f} to the identifier"
-        log.info("%s/%s: not %s (%.2f; sounds like %s): %s", self.room, self.peer_id, self.speaks,
-                 p.get(self.speaks, 0.0), heard, " / ".join(u.text for u in units))
+        spoken = other if vetoed else heard
+        log.info("%s/%s: not %s (%.2f; sounds like %s%s): %s", self.room, self.peer_id, self.speaks,
+                 p.get(self.speaks, 0.0), spoken, f", {q[other]:.2f} to the identifier" if vetoed else "",
+                 " / ".join(u.text for u in units))
         self._to_loop(self._tell_language)
-        return []
+        if not self.cfg.other_language_original:
+            return []
+        for u in units:
+            u.spoken = spoken if spoken and spoken not in TRANSLATED else "other"
+        return units
 
     def _tell_language(self) -> None:
         now = time.monotonic()
@@ -282,8 +312,9 @@ class SpeakerPipeline:
         if peer is None or now - self._language_told < LANGUAGE_NOTICE_S:
             return
         self._language_told = now
-        name = {"en": "English", "es": "Spanish", "fr": "French"}.get(self.speaks, self.speaks)
-        peer.link.send_json(msg_error("language", f"That did not sound like {name}, so it was not translated"))
+        name = LANGUAGE_NAMES.get(self.speaks, self.speaks)
+        then = "the others heard your own voice" if self.cfg.other_language_original else "it was not translated"
+        peer.link.send_json(msg_error("language", f"That did not sound like {name}, so {then}"))
 
     def _on_units(self, units: list[SourceUnit], utterance_end: bool) -> None:
         for unit in units:
@@ -308,7 +339,12 @@ class SpeakerPipeline:
     # ── MT ────────────────────────────────────────────────────────────────────
 
     def _translate(self, unit: SourceUnit, utterance: int) -> None:
-        targets = list(self.streams)
+        as_said = [t for t in self.streams if unit.spoken and (unit.spoken == t or unit.spoken not in TRANSLATED)]
+        if as_said:
+            said, audio = self._as_said(unit)
+            for t in as_said:
+                self.streams[t].on_original(said, utterance, audio)
+        targets = [t for t in self.streams if t not in as_said]
         if not targets:
             return
         source = self.speaks
@@ -329,6 +365,18 @@ class SpeakerPipeline:
             stream = self.streams.get(target)
             if stream is not None:
                 stream.on_translation(unit, utterance, text)
+
+    def _as_said(self, unit: SourceUnit) -> tuple[SourceUnit, np.ndarray]:
+        """The clause with its span widened a little (not into the clause before), and the speaker's audio of it."""
+        before = self.units.get(unit.id - 1)
+        start = max(unit.src_start - ORIGINAL_PAD_S, before.src_end if before is not None else 0.0, 0.0)
+        end = unit.src_end + min(ORIGINAL_PAD_S, max(0.1, unit.pause_after))
+        a = max(int(round(start * SAMPLE_RATE)), self._recent_first)
+        b = min(int(round(end * SAMPLE_RATE)), self._recent_first + self._recent_n)
+        if b <= a:
+            return unit, np.zeros(0, np.float32)
+        audio = np.concatenate(self._recent)[a - self._recent_first:b - self._recent_first]
+        return dataclasses.replace(unit, src_start=a / SAMPLE_RATE, src_end=b / SAMPLE_RATE), audio
 
     # ── voice enrolment ───────────────────────────────────────────────────────
 

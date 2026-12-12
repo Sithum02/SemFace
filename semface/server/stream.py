@@ -10,6 +10,9 @@ starts at max(src_start + D, its first audio, previous end + gap), is sped up (p
 up. Frame k of a clause is due at start + 20 ms * k (+ any stall), and is stamped
 t_ms = t_ms(src_start) + 20 * k, so the listener's A/V sync shows the speaker's video from the
 start of the clause they are hearing.
+
+A clause the speaker said in another language (SourceUnit.spoken) goes the same way with their own audio in place of
+the TTS (`on_original`): same delay, same mouth driver, its caption only the language's name, e.g. "(Sinhala)".
 """
 from __future__ import annotations
 
@@ -105,6 +108,7 @@ class _Clause:
     chunk_ready: list[float] = field(default_factory=list)
     chunk_seconds: list[float] = field(default_factory=list)
     audio_samples: int = 0
+    original: np.ndarray | None = None  # the speaker's own audio (24 kHz), played in place of a translation
 
 
 @dataclass(order=True)
@@ -158,6 +162,18 @@ class TranslatedStream:
     def submit(self, clause: _Clause) -> None:
         sp = self.speaker
         self.engine.tts_worker_for(self.key).submit(self._tts_job, clause, sp.voice, sp.voice_version)
+
+    def on_original(self, unit: SourceUnit, utterance: int, audio: np.ndarray) -> None:
+        """A clause to be heard as the speaker said it (event loop). Through the TTS worker all the same, so that it
+        keeps its place among the clauses before and after it; it needs no voice."""
+        if self.closed or audio.size == 0:
+            return
+        from .speaker import LANGUAGE_NAMES
+
+        name = LANGUAGE_NAMES.get(unit.spoken, "not translated" if unit.spoken == "other" else unit.spoken)
+        clause = _Clause(unit, f"({name})", utterance, self.speaker.timeline.t_ms_at(unit.src_start),
+                         original=np.asarray(audio, np.float32))
+        self.engine.tts_worker_for(self.key).submit(self._original_job, clause)
 
     def close(self) -> None:
         self.closed = True
@@ -223,12 +239,24 @@ class TranslatedStream:
             post.submit(self._on_piece, clause, np.asarray(piece, np.float32), sp.now())
         post.submit(self._on_end, clause)
 
+    def _original_job(self, _state, clause: _Clause) -> None:
+        sp, post = self.speaker, self.engine.post
+        if self.closed:
+            return
+        late = sp.now() - (clause.unit.src_start + self.cfg.delay_s)
+        if late > self.cfg.max_lateness_s:
+            post.submit(lambda _: self._skip(clause, late))
+            return
+        clause.tts_started = sp.now()
+        post.submit(self._on_piece, clause, clause.original, sp.now())
+        post.submit(self._on_end, clause)
+
     # ── post worker ───────────────────────────────────────────────────────────
 
     def _on_piece(self, _state, clause: _Clause, piece: np.ndarray, generated_at: float) -> None:
         if self.closed or piece.size == 0:
             return
-        if self.engine.tts_sample_rate != SAMPLE_RATE:
+        if clause.original is None and self.engine.tts_sample_rate != SAMPLE_RATE:
             clause.resampler = clause.resampler or Resampler(self.engine.tts_sample_rate, SAMPLE_RATE)
             piece = clause.resampler(piece)
         clause.chunk_ready.append(generated_at)
@@ -265,7 +293,8 @@ class TranslatedStream:
         texts = self._captions.setdefault(clause.utterance, [])
         texts.append(clause.text)
         self._push(clause.start, "json", msg_caption(
-            "text", sp.peer_id, clause.utterance, " ".join(texts), unit.text, self.target, clause.t0_ms))
+            "text", sp.peer_id, clause.utterance, " ".join(texts), "" if clause.original is not None else unit.text,
+            self.target, clause.t0_ms))
         held, clause.held = clause.held, []
         for piece in held:
             self._emit(clause, clause.stretcher.push(piece))
@@ -344,7 +373,8 @@ class TranslatedStream:
         texts = self._captions.setdefault(clause.utterance, [])
         texts.append(clause.text)
         self._push(now, "json", msg_caption("text", self.speaker.peer_id, clause.utterance, " ".join(texts),
-                                            clause.unit.text, self.target, clause.t0_ms))
+                                            clause.unit.text if clause.original is None else "", self.target,
+                                            clause.t0_ms))
         if self.speaker.unit_ends.get(clause.unit.id):
             self._end_utterance(clause, now)
         self.stats["skipped"] += 1
@@ -353,7 +383,8 @@ class TranslatedStream:
     def _end_utterance(self, clause: _Clause, due: float) -> None:
         texts = self._captions.pop(clause.utterance, [clause.text])
         self._push(due, "json", msg_caption("utterance_end", self.speaker.peer_id, clause.utterance,
-                                            " ".join(texts), clause.unit.text, self.target, clause.t0_ms))
+                                            " ".join(texts), clause.unit.text if clause.original is None else "",
+                                            self.target, clause.t0_ms))
         for old in [u for u in self._captions if u < clause.utterance]:  # never-ended ones
             del self._captions[old]
 
@@ -368,9 +399,11 @@ class TranslatedStream:
             "start_delay": round(clause.start - u.src_start, 3), "lateness": round(lateness, 3),
             "speedup": round(clause.speedup, 3), "audio_s": round(audio_s, 3), "frames": clause.frames,
             "underruns": clause.underruns, "stall_s": round(clause.stall_s, 3), "t0_ms": clause.t0_ms,
+            "as_said": u.spoken if clause.original is not None else "",
         }
-        log.info("%s clause %d: start delay %.2f s (late %.2f), x%.2f, %d frames, %d underruns", self.key, u.id,
-                 rec["start_delay"], lateness, clause.speedup, clause.frames, clause.underruns)
+        log.info("%s clause %d%s: start delay %.2f s (late %.2f), x%.2f, %d frames, %d underruns", self.key, u.id,
+                 f" (as said, {u.spoken})" if clause.original is not None else "", rec["start_delay"], lateness,
+                 clause.speedup, clause.frames, clause.underruns)
         if self._log_path is not None:
             try:
                 self._log_path.parent.mkdir(parents=True, exist_ok=True)
