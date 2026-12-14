@@ -341,6 +341,31 @@ class WavMic:
         self._clock.stop()
 
 
+SHED_BLOCK_S = 0.010
+
+
+def shed_backlog(buf: np.ndarray, keep: int, block: int) -> np.ndarray:
+    """A live voice's queue cut back to about `keep` samples once it holds more
+    than twice that, by dropping its quietest `block`-long pieces: pauses go
+    first, so speech mostly survives (what NetEQ's "accelerate" does, cruder).
+
+    Why (two-laptop call, 14 Dec 2026): voice over a WebSocket on Wi-Fi comes in
+    bursts; each burst left up to the 1.5 s cap queued, the queue never drained,
+    and the face, which waits for the voice (AVSync), ran 0.5-1.7 s late."""
+    if keep <= 0 or block <= 0 or buf.size <= 2 * keep:
+        return buf
+    n = buf.size // block
+    if n < 2:
+        return buf[-keep:]
+    head, tail = buf[: n * block].reshape(n, block), buf[n * block:]
+    drop = min(n - 1, -(-(buf.size - keep) // block))
+    energy = np.square(head, dtype=np.float64).mean(axis=1)
+    energy[-1] = np.inf                             # never the newest whole piece
+    keep_mask = np.ones(n, dtype=bool)
+    keep_mask[np.argsort(energy, kind="stable")[:drop]] = False
+    return np.concatenate([head[keep_mask].ravel(), tail])
+
+
 class SpeakerMixer:
     """Sums every peer's decoded audio into one output stream.
 
@@ -358,6 +383,7 @@ class SpeakerMixer:
         self._buffers: dict[str, np.ndarray] = {}
         self._lock = threading.Lock()
         self.underruns = 0
+        self.shed_samples = 0                       # live-voice backlog dropped (push keep_up_s)
         self._stream = self._open(sample_rate, blocksize, device)
 
     def _open(self, sample_rate: int, blocksize: int, device: Optional[int]):
@@ -392,15 +418,23 @@ class SpeakerMixer:
                 pass
         return mix
 
-    def push(self, peer_id: str, pcm: np.ndarray, cap_s: Optional[float] = None):
+    def push(self, peer_id: str, pcm: np.ndarray, cap_s: Optional[float] = None,
+             keep_up_s: Optional[float] = None):
         """Queue audio for one source. `cap_s` overrides the buffer limit for
-        sources that arrive in bursts longer than it, like synthesised speech."""
+        sources that arrive in bursts longer than it, like synthesised speech.
+        `keep_up_s`: a live voice; once a network burst leaves more than twice
+        this queued, the queue is cut back to it (shed_backlog), so the voice,
+        and the face that waits for it, stay close to live."""
         cap = self._cap if cap_s is None else int(self.sample_rate * cap_s)
         with self._lock:
             buf = self._buffers.get(peer_id)
             buf = pcm.astype(np.float32) if buf is None else np.concatenate([buf, pcm])
             if buf.size > cap:                     # late audio is useless audio
                 buf = buf[-cap:]
+            if keep_up_s is not None:
+                before = buf.size
+                buf = shed_backlog(buf, int(self.sample_rate * keep_up_s), int(self.sample_rate * SHED_BLOCK_S))
+                self.shed_samples += before - buf.size
             self._buffers[peer_id] = buf
 
     def drop(self, peer_id: str):

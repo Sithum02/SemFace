@@ -62,7 +62,7 @@ from .recording import CallRecorder, default_recording_path
 from .dsp import VoiceProcessor
 from .motion import NaturalMotion, NetworkSimulator
 from .expression import GAIN_RANGE, ExpressionShaper, IdleMotion
-from .codec import (RENDERERS, TRACKERS, ReceiverCodec, SenderCodec, calibration_from_images,
+from .codec import (RENDERERS, TRACK_LOCK, TRACKERS, ReceiverCodec, SenderCodec, calibration_from_images,
                     decode_reference_jpeg, encode_reference_image, load_reference_rgb,
                     load_tracked_avatar, make_renderer, make_tracker, normalize_tracked,
                     pack_tracked_avatar, split_reference_items)
@@ -92,6 +92,9 @@ AV_SYNC_SLACK_MS = 10
 # Translated speech comes back in bursts faster than it plays, so its ring buffer
 # has to hold a whole utterance rather than the default 1.5 s.
 VOICE_BUFFER_S = 30.0
+# An original (untranslated) voice is played at most about this far behind what has arrived: a backlog left
+# by a network burst is shed (media.shed_backlog), and the face, which waits for the voice, stays live too.
+LIVE_VOICE_KEEP_S = 0.15
 MIC_CHUNK_MS = 20            # one Opus frame
 
 CAPTION_HOLD_S = 5.0         # a caption stays this long after its voice ends
@@ -526,11 +529,17 @@ class ConferenceApp:
         so receivers can build the avatar without a tracker of their own."""
         print("  tracking your reference for the receivers (first time ~40 s, then cached) …")
         frame = self.reference_rgb[0] if frame is None else frame
+        rgb = np.ascontiguousarray(frame[..., :3], dtype=np.uint8)
         try:
             with self.render_lock:
-                self.renderer.load()
-                tracked, seconds, cached = self.renderer.track(
-                    np.ascontiguousarray(frame[..., :3], dtype=np.uint8))
+                self.renderer.load()                # quick once loaded
+            try:                                    # beside rendering: the faces on screen keep moving
+                with TRACK_LOCK:
+                    tracked, seconds, cached = self.renderer.track(rgb)
+            except Exception as exc:                # e.g. out of GPU memory next to the renderer
+                log.warning("tracking beside rendering failed (%s); tracking alone", exc)
+                with self.render_lock, TRACK_LOCK:
+                    tracked, seconds, cached = self.renderer.track(rgb)
         except Exception as exc:
             log.warning("could not track the reference here (%s); sending images only", exc)
             return None
@@ -788,7 +797,8 @@ class ConferenceApp:
             rec = self.recorder
             if rec is not None:
                 rec.audio(peer_id, pcm, SAMPLE_RATE, t_ms=t_ms)
-        self.speaker.push(peer_id, pcm, cap_s=VOICE_BUFFER_S if translated else None)
+        self.speaker.push(peer_id, pcm, cap_s=VOICE_BUFFER_S if translated else None,
+                          keep_up_s=None if translated else LIVE_VOICE_KEEP_S)
 
     def _on_mouth(self, peer_id: str, packet: bytes):
         """Audio-driven mouth for a peer's translated voice (event-loop thread)."""

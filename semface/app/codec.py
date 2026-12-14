@@ -44,6 +44,17 @@ from .protocol import diff_t_ms
 log = logging.getLogger("codec")
 
 _MASK = 0xFFFFFFFF
+
+# Tracking a face (GAGAvatar_track) takes seconds, the first time and on a busy GPU minutes. It runs under this
+# lock, not the render lock, so the faces on screen keep moving meanwhile. Only one tracking at a time: the renderer
+# holds one tracker. (14 Dec 2026 call: tracking under the render lock froze the other side for ~6 min.)
+TRACK_LOCK = threading.Lock()
+
+
+def track_outside_render(renderer, rgb: np.ndarray) -> dict:
+    """renderer.track(rgb)'s result, while rendering goes on (TRACK_LOCK only)."""
+    with TRACK_LOCK:
+        return renderer.track(np.ascontiguousarray(np.asarray(rgb)[..., :3], dtype=np.uint8))[0]
 _ART_IDX = np.array(MOUTH_ARTICULATION_IDX, dtype=np.int64)
 N_ARTICULATION = len(MOUTH_ARTICULATION)          # 22
 _REST = np.zeros(N_ARTICULATION, np.float32)   # the resting mouth (codes are relative to the sender's neutral face)
@@ -439,6 +450,13 @@ class ReceiverCodec:
             frames = [tracked["image"]]
         if not frames:
             raise ValueError("no reference frames")
+        if tracked is None and hasattr(self.renderer, "track") and hasattr(self.renderer, "build_from_tracked"):
+            # The sender could not track its face: track it here, outside the render lock, so the current
+            # avatar keeps following the live codes until the new one is ready.
+            try:
+                tracked = track_outside_render(self.renderer, frames[0])
+            except Exception as exc:
+                log.warning("tracking the new reference beside rendering failed (%s); trying again alone", exc)
         with self.render_lock:
             if tracked is not None and hasattr(self.renderer, "build_from_tracked"):
                 avatar = self.renderer.build_from_tracked(tracked)
@@ -832,7 +850,7 @@ def split_reference_items(items: list[bytes]) -> tuple[list[bytes], Optional[dic
 
 
 __all__ = [
-    "normalize_tracked", "load_tracked_avatar", "pack_tracked_avatar", "unpack_tracked_avatar",
+    "TRACK_LOCK", "track_outside_render", "normalize_tracked", "load_tracked_avatar", "pack_tracked_avatar", "unpack_tracked_avatar",
     "is_tracked_item", "split_reference_set", "split_reference_items", "is_refiner_item", "TRACKED_MAGIC",
     "SenderCodec", "ReceiverCodec", "MouthTrack", "merge_mouth", "to_display_bgr",
     "make_renderer", "make_tracker", "encode_packet", "decode_packet", "decode_mouth",
