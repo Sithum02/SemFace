@@ -176,21 +176,17 @@ python -m semface.app.client --room demo --name Bob --camera -1 --reference me.j
 
 ## Enrollment (lobby)
 
-Press **Capture poses**. The preview shows one prompt at a time:
+Press **Take photo**, relax your face and look into the lens, then press Space:
+one photo is taken after a 3-second countdown (Esc cancels). It is saved in
+`%USERPROFILE%\.semface_app\captures`. Instead, you can use **Choose photo…** or
+an example.
 
-1. neutral face, look into the lens
-2. smile showing your teeth
-3. turn your head a little to your left
-4. turn your head a little to your right
-5. optional: open your mouth wide, "aah"
+One photo, because that is all the face uses: GAGAvatar builds the 3D head from
+one photo, and the neutral calibration reads the same photo. Until 14 Dec 2026
+the lobby took five poses (neutral, smile, left, right, "aah"); the other four
+were sent to every peer but never used.
 
-Press Space for the first pose; the next three follow by themselves after a
-3-second countdown each. After pose 4 you can capture "aah" or press **Done**.
-**Done** appears once 3 poses are captured; Esc cancels before that. The frames
-are saved in `%USERPROFILE%\.semface_app\captures`. Instead of capturing, you
-can use **Choose files…** (pick 1–5 images, neutral first) or an example.
-
-With `--video`, the lobby captures the poses from the clip.
+With `--video`, the lobby takes the photo from the clip.
 
 During the call, **I** picks a new set of image files. It is sent to everyone,
 and to anyone who joins later.

@@ -2428,9 +2428,12 @@ def parse_args(argv=None):
                         "gagavatar or lam (neural, need their weights)")
     g.add_argument("--device", default=None,
                    help="Device for the renderer, e.g. cuda or cpu (default: its own choice)")
-    g.add_argument("--lip-correction", action=argparse.BooleanOptionalAction, default=True,
+    # Off by default since 14 Dec 2026: on our own webcam clip and on a public one, the corrected mouth
+    # stayed nearly shut while the speaker talked (side-by-side renders), although it scored better on
+    # lip-point distance in the 11 Dec evaluation (paper/results/04_map.md).
+    g.add_argument("--lip-correction", action=argparse.BooleanOptionalAction, default=False,
                    help="correct the mouth values you send so that your drawn lips follow your own "
-                        "(needs the calibration; weights/lip_refine.npz)")
+                        "(needs the calibration; weights/lip_refine.npz). Off by default: it closed the mouth too much")
     g.add_argument("--calibrate", action=argparse.BooleanOptionalAction, default=True,
                    help="Send expression relative to your neutral face, measured on the first "
                         "reference frame (on by default; --no-calibrate sends raw blendshapes)")

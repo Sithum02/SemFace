@@ -65,18 +65,16 @@ def __getattr__(name):
 CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".semface_app")
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
 
-# Enrollment: the poses asked for in the lobby, in order. The first
-# REQUIRED_STEPS run hands-free one after another; the last one is optional.
+# Enrollment: one neutral photo. The face models build the 3D head from one
+# photo (gagavatar.build uses reference_frames[0] only), and the neutral
+# calibration reads that same photo, so further poses were sent but never used
+# (14 Dec 2026). The step machinery below still takes a longer list.
 ENROLL_STEPS = (
     ("neutral", "Neutral face, look into the lens"),
-    ("smile", "Smile showing your teeth"),
-    ("left", "Turn your head a little to your left"),
-    ("right", "Turn your head a little to your right"),
-    ("aah", "Open your mouth wide: say “aah” (optional)"),
 )
-REQUIRED_STEPS = 4
-MIN_REFERENCES = 3           # "Done" is offered from this many poses on
-MAX_REFERENCES = 5
+REQUIRED_STEPS = 1
+MIN_REFERENCES = 1           # "Done" is offered from this many photos on
+MAX_REFERENCES = 1
 COUNTDOWN_S = 3.0
 POSE_PAUSE_S = 0.8           # breather between one capture and the next countdown
 
@@ -275,7 +273,7 @@ def _ask_image_paths(parent: QWidget, start_dir: str) -> list:
     """Pick one or more reference images (neutral face first)."""
     patterns = " ".join(f"*{e}" for e in IMAGE_EXTS)
     paths, _ = QFileDialog.getOpenFileNames(
-        parent, f"Choose 1–{MAX_REFERENCES} reference images (neutral face first)",
+        parent, "Choose a photo of your face (neutral, looking into the lens)",
         start_dir, f"Images ({patterns});;All files (*)")
     return list(paths)
 
@@ -663,7 +661,7 @@ class LobbyDialog(QDialog):
 
         row = QHBoxLayout()
         row.setSpacing(12)
-        self.browse_btn = _button("Choose files…")
+        self.browse_btn = _button("Choose photo…")
         self.camera_btn = _button("")
         self.camera_btn.setEnabled(self.camera_index >= 0 or bool(self.video_path))
         if not self.camera_btn.isEnabled():
@@ -908,9 +906,9 @@ class LobbyDialog(QDialog):
 
     def validate(self) -> str:
         if not self.reference_paths and self.avatar_choice is None:
-            return "Add your face: capture your poses, choose files, or pick one of your avatars."
+            return "Add your face: take a photo, choose one, or pick one of your avatars."
         if self.cam is not None:
-            return "Finish capturing your poses first (Done or Esc)."
+            return "Finish taking your photo first (or Esc)."
         if not self.name_edit.text().strip():
             return "Enter your name."
         if not self.room_edit.text().strip():
@@ -1054,8 +1052,7 @@ class LobbyDialog(QDialog):
         if n == 0:
             return ""
         if n == 1:
-            return (f"1 frame ({os.path.basename(self.reference_paths[0])}). "
-                    "3–5 poses give the renderer more to work with.")
+            return f"Your photo: {os.path.basename(self.reference_paths[0])}"
         return f"{n} reference frames"
 
     def _refresh_thumbs(self):
@@ -1144,8 +1141,7 @@ class LobbyDialog(QDialog):
         _, text = ENROLL_STEPS[self.step]
         self.preview.prompt = f"{self.step + 1}/{len(ENROLL_STEPS)} · {text}"
         if self.step == 0:
-            self._msg("Centre your face and follow the prompts. Press Capture (Space); "
-                      "the next poses then follow on their own.")
+            self._msg("Centre your face, relax it and look into the lens. Press Capture (Space).")
         elif self.step >= REQUIRED_STEPS:
             self._msg("Optional last pose: press Capture (Space), or Done to finish.")
         else:
@@ -1171,7 +1167,7 @@ class LobbyDialog(QDialog):
         paths = list(self.session)
         self._stop_camera()
         if self._set_references(paths):
-            self._msg(f"Captured {len(paths)} poses → {self.capture_dir}", th.GREEN)
+            self._msg(f"Photo taken → {self.capture_dir}", th.GREEN)
 
     def _stop_camera(self):
         self._cam_timer.stop()
@@ -1190,11 +1186,11 @@ class LobbyDialog(QDialog):
 
     def _update_camera_buttons(self):
         if self.cam is None:
-            self.browse_btn.setText("Choose files…")
+            self.browse_btn.setText("Choose photo…")
             self.browse_btn.setProperty("kind", "default")
             self.browse_btn.setEnabled(True)
             self.camera_btn.setText("Capture from video" if self.video_path
-                                    else "Capture poses")
+                                    else "Take photo")
         else:
             counting = self.countdown_end is not None
             optional = self.step >= REQUIRED_STEPS
