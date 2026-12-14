@@ -9,7 +9,7 @@ The whole system works: face, voice, live translation and the app. Two laptops c
 | Part | What is used now | Where |
 |---|---|---|
 | Face code | 52 face movements + head pose, relative to the resting face, arithmetic-coded (format 'R') | `semface/code/` |
-| Face movements → 3D head | map v3c: fitted through the renderer, then its mouth on real lips and its blinks on real eyelids | `weights/arkit_to_flame/gagavatar_synth.npz` (in git) |
+| Face movements → 3D head | **map v2 again since 14 Dec** (the 8–10 Dec map, fitted through the renderer; user's choice for the demo). v3c (mouth tuned on real lips, blinks on real eyelids, 11 Dec) is kept as `gagavatar_synth_v3c.npz` | `weights/arkit_to_flame/gagavatar_synth.npz` (in git) |
 | Lip correction | the sender adjusts the mouth values it sends until the drawn lips go where its own lips are. **Off by default since 14 Dec** (`--lip-correction` turns it on): in side-by-side renders it kept the mouth nearly shut while talking | `semface/code/lip_refine.py`, `weights/lip_refine.npz` (in git) |
 | 3D head | GAGAvatar, from one photo | `semface/render/` |
 | Refiner | our 3.1 M-parameter network ("base5"), distilled from GAGAvatar's 48.7 M. The average of two training runs, v5 and v6 | `weights/refiner/student_base.pt` (not in git) |
