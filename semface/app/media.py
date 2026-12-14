@@ -12,6 +12,7 @@ MotionJitterBuffer, RateMeter) can be used and unit-tested with numpy only.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections import deque
@@ -264,6 +265,12 @@ def grab_video_frames(path: str, count: int = 5, max_side: int = 640) -> list[np
     return frames
 
 
+# Sound-card buffering. PortAudio's default is the device's "high" latency: 180 ms each way through MME on the
+# test laptops, which put ~0.36 s into every call (14 Dec 2026 call: voice and face 0.41 s behind). "low" is
+# 90 ms there and still glitch-free in the calls; SEMFACE_AUDIO_LATENCY=high brings the old behaviour back.
+AUDIO_LATENCY = os.environ.get("SEMFACE_AUDIO_LATENCY", "low")
+
+
 class MicReader:
     """Delivers fixed-size mono float32 chunks to a callback on the audio thread."""
 
@@ -277,7 +284,18 @@ class MicReader:
         self._on_chunk = on_chunk
         self._stream = sd.InputStream(
             samplerate=self.sample_rate, channels=1, dtype="float32",
-            blocksize=chunk_samples, device=device, callback=self._cb)
+            blocksize=chunk_samples, device=device, callback=self._cb, latency=AUDIO_LATENCY)
+
+    @property
+    def input_latency_ms(self) -> float:
+        """How long the device held a chunk before our callback got it.
+        Not taken off the voice's capture stamp: camera frames are stamped
+        when read too, and their own delay is similar, so the two cancel;
+        correcting only the voice would put it ahead of the lips."""
+        try:
+            return float(self._stream.latency) * 1000
+        except Exception:
+            return 0.0
 
     def _cb(self, indata, frames, time_info, status):
         self._on_chunk(indata[:, 0].copy())
@@ -389,7 +407,7 @@ class SpeakerMixer:
     def _open(self, sample_rate: int, blocksize: int, device: Optional[int]):
         return _sd().OutputStream(
             samplerate=sample_rate, channels=1, dtype="float32",
-            blocksize=blocksize, device=device, callback=self._cb)
+            blocksize=blocksize, device=device, callback=self._cb, latency=AUDIO_LATENCY)
 
     def _cb(self, outdata, frames, time_info, status):
         outdata[:, 0] = self._mix(frames)
