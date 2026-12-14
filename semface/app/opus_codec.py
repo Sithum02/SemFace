@@ -140,6 +140,16 @@ class OpusDecoder:
             raise ValueError(f"bad Opus packet ({got})")
         return self._out[:got].astype(np.float32) / 32768.0
 
+    def decode_lost(self, samples: int = FRAME_SAMPLES) -> np.ndarray:
+        """`samples` of Opus packet-loss concealment for a packet that never
+        came (it continues the voice and fades it, and keeps the decoder in
+        step for the next packet). For the peer-to-peer voice (voice_p2p.py)."""
+        ptr = self._out.ctypes.data_as(ctypes.POINTER(ctypes.c_int16))
+        got = self._op.opus_decode(self._dec, None, 0, ptr, int(samples), 0)
+        if got < 0:
+            raise ValueError(f"Opus concealment failed ({got})")
+        return self._out[:got].astype(np.float32) / 32768.0
+
 
 def peek_available() -> Optional[str]:
     """None when Opus can be used, else the reason it can't."""

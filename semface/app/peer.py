@@ -11,16 +11,19 @@ the layout without DCEP round-trips:
   id 2  blob    reliable, ordered      the reference-frame set (several JPEGs)
   id 3  motion  unreliable, unordered  SemanticCode packets ('S') or bundles of
                                        several ('Q' or 'R', semface/code/bundle.py),
-                                       drop on loss
+                                       drop on loss; and, in calls without
+                                       translation, the voice ('O', voice_p2p.py)
 
 If the direct link cannot be made (a firewall or antivirus that drops UDP between
 the laptops, client isolation, a DTLS stall), the same three channels are carried
 through the signaling server's websocket instead (TCP, via the host): see
 NeuralPeer.use_relay. Both sides switch together.
 
-Audio is not carried here: it goes through the relay server as Opus
-(see audio_relay.py). The motion channel is deliberately lossy: retransmitting a
-50 ms-old pose costs more than skipping it.
+Voice goes through the relay server as Opus (audio_relay.py) when it is to be
+translated. Without translation (--voice-path p2p, since 15 Dec 2026) it rides the
+motion channel as 'O' messages (voice_p2p.py), next to the face codes it goes
+with. The motion channel is deliberately lossy: retransmitting a 50 ms-old pose
+or voice frame costs more than skipping (or concealing) it.
 """
 
 import asyncio
@@ -37,6 +40,7 @@ from aiortc.sdp import candidate_from_sdp, candidate_to_sdp
 from . import protocol as P
 from .codec import BUNDLE_MAGIC, PACKET_MAGIC, RBUNDLE_MAGIC
 from .media import RateMeter
+from .voice_p2p import VOICE_MAGIC
 
 MOTION_MAGICS = (PACKET_MAGIC, BUNDLE_MAGIC, RBUNDLE_MAGIC)
 
@@ -119,6 +123,7 @@ log = logging.getLogger("peer")
 
 CH_CTRL, CH_BLOB, CH_MOTION = 1, 2, 3
 MOTION_BACKPRESSURE_BYTES = 64 * 1024
+VOICE_BACKPRESSURE_BYTES = 16 * 1024        # ~0.5 s of voice queued: drop, stay live
 
 
 DEFAULT_STUN = "stun:stun.l.google.com:19302"
@@ -230,6 +235,7 @@ class NeuralPeer:
 
         # Injected by the application.
         self.on_motion: Callable[[str, bytes], None] = lambda pid, data: None
+        self.on_voice: Callable[[str, bytes], None] = lambda pid, data: None
         self.on_reference: Callable[[str, list], None] = lambda pid, images: None
         self.on_ctrl: Callable[[str, dict], None] = lambda pid, msg: None
         self.on_state: Callable[[str, str], None] = lambda pid, state: None
@@ -292,7 +298,13 @@ class NeuralPeer:
     def _on_motion_message(self, message):
         # Decoding happens in the app's ReceiverCodec; here we only check
         # that it is a SemanticCode packet or bundle and count its bytes.
-        if not isinstance(message, bytes) or message[:1] not in MOTION_MAGICS:
+        if not isinstance(message, bytes):
+            return
+        if message[:1] == VOICE_MAGIC:
+            self.stats_rx.add_audio(len(message))
+            self.on_voice(self.peer_id, message)
+            return
+        if message[:1] not in MOTION_MAGICS:
             return
         self.stats_rx.add_motion(len(message))
         self.on_motion(self.peer_id, message)
@@ -451,6 +463,17 @@ class NeuralPeer:
             return False                     # congested: skip rather than queue
         self.motion.send(payload)
         self.stats_tx.add_motion(len(payload))
+        return True
+
+    def send_voice(self, payload: bytes) -> bool:
+        """One 'O' voice message on the motion channel (voice_p2p.py)."""
+        if self.motion.readyState != "open":
+            return False
+        limit = RELAY_BACKPRESSURE_BYTES if self.relayed else VOICE_BACKPRESSURE_BYTES
+        if self.motion.bufferedAmount > limit:
+            return False                     # congested: skip rather than queue
+        self.motion.send(payload)
+        self.stats_tx.add_audio(len(payload))
         return True
 
     def transport_counters(self) -> Optional[TransportCounters]:

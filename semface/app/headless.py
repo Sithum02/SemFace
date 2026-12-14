@@ -62,6 +62,10 @@ class Snapshot:
     lost: int = 0
     dropped: int = 0
     renders: int = 0
+    tx_voice_msgs: int = 0       # peer-to-peer voice ('O' messages, voice_p2p.py)
+    tx_voice_bytes: int = 0
+    rx_voice_msgs: int = 0
+    rx_voice_bytes: int = 0
     dtls: Optional[tuple] = None  # peer.TransportCounters
 
 
@@ -73,6 +77,8 @@ class PeerWindow:
     last: Optional[Snapshot] = None
     latency_ms: list = field(default_factory=list)
     render_ms: list = field(default_factory=list)
+    voice_rx: object = None       # their peer-to-peer voice (kept: the peer may leave before the summary)
+    voice_latency: object = None
 
 
 class FrameSaver:
@@ -170,6 +176,10 @@ class HeadlessRunner:
             s.tx_msg_bytes = peer.stats_tx.motion.total_bytes
             s.rx_msgs = peer.stats_rx.motion.total_packets
             s.rx_msg_bytes = peer.stats_rx.motion.total_bytes
+            tx_a, rx_a = getattr(peer.stats_tx, "audio", None), getattr(peer.stats_rx, "audio", None)
+            if tx_a is not None and rx_a is not None:
+                s.tx_voice_msgs, s.tx_voice_bytes = tx_a.total_packets, tx_a.total_bytes
+                s.rx_voice_msgs, s.rx_voice_bytes = rx_a.total_packets, rx_a.total_bytes
             counters = peer.transport_counters()
             s.dtls = tuple(counters) if counters is not None else None
         return s
@@ -195,6 +205,8 @@ class HeadlessRunner:
                     and peer._channels_open:
                 w.ready_at = now
             snap = self._snapshot(remote)
+            if getattr(remote, "voice_rx", None) is not None:
+                w.voice_rx, w.voice_latency = remote.voice_rx, remote.voice_latency_ms
             if w.start is None and w.ready_at is not None and now - w.ready_at >= self.args.warmup:
                 with self._lock:
                     w.start = snap
@@ -348,6 +360,8 @@ class HeadlessRunner:
             entry = rates(w.start, w.last)
             entry["latency_ms"] = _dist(w.latency_ms)
             entry["render_ms"] = _dist(w.render_ms)
+            if w.voice_rx is not None:              # their peer-to-peer voice (voice_p2p.py)
+                entry["voice"] = {**w.voice_rx.stats(), "latency_ms": _dist(list(w.voice_latency))}
             out["peers"][name] = entry
         n = max(1, self._you["ticks"])
         out["your_time_share"] = {k: round(v / n, 3) for k, v in self._you.items() if k != "ticks"}
@@ -383,6 +397,18 @@ def rates(a: Snapshot, b: Snapshot) -> dict:
         "skipped": b.dropped - a.dropped,
         "render_fps": round((b.renders - a.renders) / dt, 2),
     }
+    v_msgs = b.tx_voice_msgs - a.tx_voice_msgs
+    if v_msgs or b.rx_voice_msgs - a.rx_voice_msgs:
+        v_bytes = b.tx_voice_bytes - a.tx_voice_bytes
+        v_mean = v_bytes / v_msgs if v_msgs else 0.0
+        r.update({
+            "tx_voice_msgs_per_s": round(v_msgs / dt, 2),
+            "tx_voice_payload_kbps": round(v_bytes * 8 / dt / 1000, 2),
+            "tx_voice_wire_est_kbps": round(v_msgs * datachannel_wire_bytes(round(v_mean)) * 8 / dt / 1000, 2)
+            if v_msgs else 0.0,
+            "tx_voice_sack_est_kbps": round(v_msgs * SACK_WIRE_BYTES * 8 / dt / 1000, 2),
+            "rx_voice_payload_kbps": round((b.rx_voice_bytes - a.rx_voice_bytes) * 8 / dt / 1000, 2),
+        })
     if a.dtls is not None and b.dtls is not None:
         ps, bs, pr, br = (y - x for x, y in zip(a.dtls, b.dtls))
         r.update({

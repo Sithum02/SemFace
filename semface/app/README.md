@@ -282,7 +282,35 @@ Peer-to-peer datachannels (`peer.py`):
 |---|---|---|---|
 | 1 | ctrl | reliable, ordered | JSON hello (name, renderer) / bye |
 | 2 | blob | reliable, ordered | the reference set |
-| 3 | motion | unreliable, unordered | 'S' SemanticCode packets, or 'R' / 'Q' bundles of N of them (`--bundle N`, `--bundle-format`) |
+| 3 | motion | unreliable, unordered | 'S' SemanticCode packets, or 'R' / 'Q' bundles of N of them (`--bundle N`, `--bundle-format`); with `--voice-path p2p`, the voice too ('O', below) |
+
+### Peer-to-peer voice (`--voice-path p2p`, 15 Dec 2026)
+
+Without translation the voice does not need the relay. With `--voice-path p2p` (what `call_host.ps1 -Audio` and
+`call_guest.ps1 -Audio` use) it travels straight to the others on the motion channel, next to the face codes, stamped
+with the same capture clock (`voice_p2p.py`):
+
+- **Message:** `'O'` | version 1 | seq u16 | t_ms u32 | n u8 | n × (len u16 | Opus packet). Two 20 ms Opus frames
+  per message (24 kbps); frame i is seq + i, captured at t_ms + 20 i.
+- **Receiver:** reorders, waits for a missing frame up to the jitter allowance (or until the speaker is about to run
+  dry), then conceals it with Opus PLC. The allowance (40–200 ms) covers the voice's arrival spread *and* how much
+  later the face codes arrive (a bundle of 3 leaves ~80 ms after its first code): the face is drawn at the voice's
+  playhead, so a voice played earlier would skip the codes still on their way. Silence is added at a talk spurt from
+  an empty queue, or in a pause when the allowance grows; pause frames are left out when a late burst put the queue
+  more than a message above it; a larger backlog is shed (`media.shed_backlog`).
+- **Hello:** `"voice_p2p": 1` (can take 'O'), `"audio": "p2p-opus"` (sends it). Older clients ignore 'O' messages;
+  a p2p client warns when a peer can't hear it, or sends its voice through a relay it does not use.
+- **No translation, no relay:** `--hear` is ignored (original voices). Translation still needs the relay
+  (`call_host.ps1 -Relay`). `-Audio -RelayVoice` keeps the old relay path. No new firewall rules: it is the same
+  WebRTC link as the face.
+
+Measured (`outputs/app_smoke/p2p_voice_15dec/`, two headless clients on one laptop, stub renderer, public clips and
+FLEURS speech, 60 s): voice heard **127–139 ms** after capture (p50; p95 130–147), face drawn **113–121 ms** after
+(p50), 1–2 % of the face codes skipped (42 % before the allowance waited for the face), 0 frames concealed. Wire per
+direction ~75 kbps (DTLS counters): voice ~37 kbps with headers + ~19 kbps of SACKs for the other side's voice, face
+~10–12 kbps. Offline, with the same receiver and playout on 60 s of speech (`tools/voice_p2p_sim.py`): Wi-Fi-like
+jitter (5 ms + exp. 8 ms, 1 % loss) 117 ms p50 / 124 p95, 1.3 % concealed, no gaps; a bad hotspot (10 + exp. 20 ms,
+3 % loss, 2 % spikes of 150 ms) 177 / 259 ms, 5 % concealed; 0.4 s stalls every 4 s with 5 % loss 270 / 480 ms.
 
 The reference set may end with a **tracked-avatar item**:
 - layout: `b"SFAV"` | version 1 | `.npz` with `image_jpeg`, `shapecode[300]` and `transform_matrix[3x4]`;

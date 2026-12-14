@@ -1,6 +1,8 @@
 # SemFace two-laptop call: the HOST laptop (runs signaling; audio via a relay).
 #   powershell -ExecutionPolicy Bypass -File tools\call_host.ps1                     # video only
-#   powershell -ExecutionPolicy Bypass -File tools\call_host.ps1 -Audio              # + plain audio, local relay (no translation)
+#   powershell -ExecutionPolicy Bypass -File tools\call_host.ps1 -Audio              # + real voices, peer to peer with the face
+#                                                                                   #   (no server, no translation; since 15 Dec 2026)
+#   powershell -ExecutionPolicy Bypass -File tools\call_host.ps1 -Audio -RelayVoice  # + real voices the old way, via a local relay
 #   powershell -ExecutionPolicy Bypass -File tools\call_host.ps1 -Relay -Hear es     # + TRANSLATED audio via the GPU server
 #   ... -Lobby      open the lobby first (name, room, avatar), then the green room ('Join now')
 #   ... -Measure 120   run 120 s without a window
@@ -13,7 +15,7 @@
 # Your personal refiner, when weights\personal\me\ holds one (made once with
 #   .\.venv\Scripts\python.exe -m train.refiner.personalize --reference <your photo> --name me),
 # is used automatically: you appear as that photo's avatar and the guest draws you with it. -NoPersonal turns it off.
-param([switch]$Audio, [switch]$Relay, [string]$Hear = "original", [string]$Speaks = "en",
+param([switch]$Audio, [switch]$Relay, [switch]$RelayVoice, [string]$Hear = "original", [string]$Speaks = "en",
       [string]$Name = "Host", [string]$Prefix = "", [string]$Room = "fyp", [switch]$NoPreviewSelf,
       [switch]$Teacher, [string]$Me = "me", [switch]$NoPersonal, [switch]$Lobby, [int]$Measure = 0)
 $ErrorActionPreference = "Stop"
@@ -30,6 +32,7 @@ if (-not $Prefix) { $Prefix = (($ip -split '\.')[0..2] -join '.') + '.' }
 # run in the guest's SemFace folder (a git clone plus the add-on pack; the old kit used .\repo\tools\...)
 $guest = "powershell -ExecutionPolicy Bypass -File .\tools\call_guest.ps1 -Server $ip"
 if ($Audio -or $Relay) { $guest += " -Audio" }
+if ($Audio -and $RelayVoice -and -not $Relay) { $guest += " -RelayVoice" }
 if ($Lobby) { $guest += " -Lobby" }
 Write-Host ""
 Write-Host "This laptop's Wi-Fi IP: $ip" -ForegroundColor Green
@@ -45,7 +48,7 @@ if ($Relay) {
   # tunnel to the GPU server's relay, open to the hotspot so the guest can use it too
   # (a Wi-Fi blink ends ssh, so it is started again: without that, nobody is heard for the rest of the call)
   $tunnel = Start-Process powershell -PassThru -ArgumentList "-NoExit", "-Command", "Write-Host 'SSH tunnel to the relay (keep open)'; while (1) { ssh -N -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o ExitOnForwardFailure=yes -L 0.0.0.0:8770:localhost:8770 fyp-gpu; Write-Host 'tunnel closed, starting it again'; Start-Sleep 2 }"
-} elseif ($Audio) {
+} elseif ($Audio -and $RelayVoice) {
   # the local relay's audio path needs librosa (not in the app's requirements)
   & $py -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('librosa') else 1)"
   if ($LASTEXITCODE -ne 0) {
@@ -59,8 +62,11 @@ Start-Sleep -Seconds 3
 $a = @("-m", "semface.app.client", "--room", $Room, "--name", $Name, "--renderer", "gagavatar", "--stun", "--ice-ip", $Prefix,
        "--signaling", "ws://127.0.0.1:8765/ws")
 if ($Lobby) { $a += "--lobby" }
-if ($Audio -or $Relay) {
+if ($Relay -or ($Audio -and $RelayVoice)) {
   $a += @("--relay", "ws://127.0.0.1:8770/v1/conf", "--voice-transport", "ws", "--speaks", $Speaks, "--hear", $Hear)
+} elseif ($Audio) {
+  # voices straight to the other laptop on the face's own WebRTC channel: no relay, voice and face arrive together
+  $a += @("--voice-path", "p2p", "--speaks", $Speaks)
 } else { $a += "--no-audio" }
 if ($NoPreviewSelf) { $a += "--no-preview-self" }
 $student = Join-Path $repo "weights\refiner\student_base.pt"

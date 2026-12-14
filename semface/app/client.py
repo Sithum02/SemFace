@@ -54,6 +54,7 @@ from . import callview as cv
 from . import protocol as P
 from . import theme, ui
 from .audio_relay import DEFAULT_SERVER, AudioRelay, lang_name
+from .voice_p2p import VOICE_P2P_VERSION, P2PVoice, VoiceReceiver, is_quiet
 from semface.code.calibration import NeutralCalibration
 
 from . import backgrounds
@@ -95,6 +96,11 @@ VOICE_BUFFER_S = 30.0
 # An original (untranslated) voice is played at most about this far behind what has arrived: a backlog left
 # by a network burst is shed (media.shed_backlog), and the face, which waits for the voice, stays live too.
 LIVE_VOICE_KEEP_S = 0.15
+VOICE_FRAME_MS = 20          # one Opus frame of the peer-to-peer voice (voice_p2p.py)
+VOICE_TICK_S = 0.01          # while a voice frame is waited for, look again this often
+VOICE_GROW_MS = 10.0         # the queue is this far below the allowance: add silence in the next pause
+VOICE_SHED_EXTRA_MS = 60.0   # one 2-frame message and a frame above the allowance are normal, not a backlog
+VOICE_MESSAGE_MS = 40.0      # one voice message (2 frames): what the queue swings by between arrivals
 MIC_CHUNK_MS = 20            # one Opus frame
 
 CAPTION_HOLD_S = 5.0         # a caption stays this long after its voice ends
@@ -262,6 +268,12 @@ class RemoteState:
     idle_at: float = 0.0                 # perf_counter of the last idle render
     voice_now: LevelMeter = field(default_factory=lambda: LevelMeter(release_s=0.08))  # syllable-fast
     netsim: Optional[NetworkSimulator] = None   # "Simulate a bad network" on their incoming motion
+    # Peer-to-peer voice (voice_p2p.py): their hello says they take ours; theirs as it arrives.
+    voice_p2p: bool = False
+    voice_rx: Optional[VoiceReceiver] = None
+    voice_tick: bool = False                # a check of voice_rx is scheduled
+    # Capture there to audible here, ms, for their peer-to-peer voice (the call's stats).
+    voice_latency_ms: "deque[int]" = field(default_factory=lambda: deque(maxlen=20000))
 
     def speaking(self) -> float:
         """Voice activity when we hear them, else lip motion (no audio)."""
@@ -476,7 +488,13 @@ class ConferenceApp:
         self.relay: Optional[AudioRelay] = None
         self.speaker: Optional[SpeakerMixer] = None
         self.mic: Optional[MicReader] = None
-        if not args.no_audio:
+        if not args.no_audio and getattr(args, "voice_path", "relay") == "p2p":
+            # No translation: the voice goes straight to the others, with the face codes (voice_p2p.py).
+            print(f"  audio: Opus {args.opus_kbps:g} kbps, peer to peer with the face "
+                  "(no server, original voices)")
+            self.relay = P2PVoice(args.name, send=self._send_voice_p2p, speaks=args.speaks,
+                                  bitrate_kbps=args.opus_kbps, on_notice=self._notices.put)
+        elif not args.no_audio:
             enrol = (f" ({args.opus_enrol_kbps:g} kbps until the relay has learnt your voice)"
                      if args.opus_enrol_kbps > args.opus_kbps else "")
             print(f"  audio: Opus {args.opus_kbps:g} kbps{enrol} via {args.relay}")
@@ -491,6 +509,7 @@ class ConferenceApp:
                 on_mouth=self._on_mouth, on_tx=self._tx_audio.add,
                 on_rx=self._on_voice_rx, on_caption=self._on_caption,
                 on_notice=self._notices.put)
+        if not args.no_audio:
             self.speaker = (WavSpeaker(args.speaker_wav, SAMPLE_RATE) if args.speaker_wav
                             else SpeakerMixer(SAMPLE_RATE, device=args.output_device))
 
@@ -770,7 +789,8 @@ class ConferenceApp:
         if rec is not None:
             rec.audio(REC_SELF, pcm, self.mic.sample_rate, t_ms=t_ms)
 
-    def _on_voice(self, peer_id: str, t_ms: int, pcm: np.ndarray, translated: bool):
+    def _on_voice(self, peer_id: str, t_ms: int, pcm: np.ndarray, translated: bool,
+                  keep_up_s: Optional[float] = None):
         """A decoded voice packet from the server (event-loop thread).
 
         `t_ms` is the sender's capture clock: the packet's own for an original
@@ -798,7 +818,7 @@ class ConferenceApp:
             if rec is not None:
                 rec.audio(peer_id, pcm, SAMPLE_RATE, t_ms=t_ms)
         self.speaker.push(peer_id, pcm, cap_s=VOICE_BUFFER_S if translated else None,
-                          keep_up_s=None if translated else LIVE_VOICE_KEEP_S)
+                          keep_up_s=None if translated else (keep_up_s or LIVE_VOICE_KEEP_S))
 
     def _on_mouth(self, peer_id: str, packet: bytes):
         """Audio-driven mouth for a peer's translated voice (event-loop thread)."""
@@ -813,6 +833,62 @@ class ConferenceApp:
         peer = self.peers.get(peer_id)
         if peer is not None:
             peer.stats_rx.add_audio(nbytes)
+
+    # ── peer-to-peer voice (voice_p2p.py) ───────────────────────────────────
+
+    def _send_voice_p2p(self, data: bytes):
+        """Event-loop thread: one 'O' voice message to everyone whose app takes it."""
+        for pid, peer in list(self.peers.items()):
+            r = self.remotes.get(pid)
+            if r is None or not r.voice_p2p:
+                continue
+            try:
+                if peer.send_voice(data):
+                    self._tx_audio.add(len(data))
+            except Exception as exc:
+                log.debug("voice send failed: %s", exc)
+
+    def _on_voice_p2p(self, pid: str, data: bytes):
+        """Event-loop thread: a voice message straight from a peer (counted by peer.py)."""
+        r = self.remotes.get(pid)
+        if r is None or self.speaker is None:
+            return
+        if r.voice_rx is None:
+            r.voice_rx = VoiceReceiver()
+        self._play_voice(pid, r, r.voice_rx.feed(data, capture_clock_ms(), self._voice_starving(pid)))
+
+    def _voice_starving(self, pid: str) -> bool:
+        """Less than one frame left to play: conceal a missing frame now rather than fall silent."""
+        return self.speaker.backlog_ms(pid) < VOICE_FRAME_MS
+
+    def _play_voice(self, pid: str, r: RemoteState, items: list):
+        rx = r.voice_rx
+        # Shed only what no jitter explains: the allowance plus one message and a frame, cut at twice that.
+        keep = (rx.target_ms + VOICE_SHED_EXTRA_MS) / 1000.0
+        for t_ms, pcm in items:
+            backlog = self.speaker.backlog_ms(pid)
+            short = rx.target_ms - backlog
+            if -short > VOICE_MESSAGE_MS + VOICE_GROW_MS and is_quiet(pcm):
+                continue                            # behind after a late burst: a pause frame is left out
+            if backlog <= 0.0 or (short > VOICE_GROW_MS and is_quiet(pcm)):
+                # A talk spurt (or the voice after a stall) starts from an empty queue, or the allowance has
+                # grown: deepen the queue to it, in a pause where the added silence is not heard. Then the next
+                # message can be a little late without a gap, and the face codes are here when they are due.
+                self.speaker.push(pid, np.zeros(int(SAMPLE_RATE * max(short, 0.0) / 1000), np.float32))
+            age = r.clock.age_ms(t_ms)
+            if age is not None:
+                r.voice_latency_ms.append(int(age + self.speaker.backlog_ms(pid) + self.speaker.output_latency_ms))
+            self._on_voice(pid, t_ms, pcm, False, keep_up_s=keep)
+        if rx.pending and not r.voice_tick and self.loop is not None:
+            r.voice_tick = True                     # a frame is waited for: look again shortly
+            self.loop.call_later(VOICE_TICK_S, self._voice_tick, pid)
+
+    def _voice_tick(self, pid: str):
+        r = self.remotes.get(pid)
+        if r is None or r.voice_rx is None or self.speaker is None:
+            return
+        r.voice_tick = False
+        self._play_voice(pid, r, r.voice_rx.drain(capture_clock_ms(), self._voice_starving(pid)))
 
     def _on_caption(self, peer_id: str, utterance: int, text: str):
         remote = self.remotes.get(peer_id)
@@ -1180,6 +1256,13 @@ class ConferenceApp:
                     rec.participant(pid, r.name)
                 r.motion_tag = self._pick_motion_tag(msg)
                 r.motion_r = r.motion_tag is not None
+                r.voice_p2p = bool(msg.get("voice_p2p"))
+                if isinstance(self.relay, P2PVoice):
+                    if not r.voice_p2p:
+                        self._notices.put(f"{r.name}'s app is older: they can't hear you (they should update)")
+                    elif msg.get("audio") != "p2p-opus":
+                        self._notices.put(f"{r.name} sends their voice through a translation server: "
+                                          "you won't hear them")
                 log.info("[%s] hello (%s, renderer %s, bundle %s)", r.name, msg.get("client", "?"),
                          msg.get("renderer", "?"), msg.get("bundle", 1))
             elif kind == "state":
@@ -1224,6 +1307,7 @@ class ConferenceApp:
             self._greet(pid)
 
         peer.on_motion = on_motion
+        peer.on_voice = self._on_voice_p2p
         peer.on_reference = on_reference
         peer.on_ctrl = on_ctrl
         peer.on_state = on_state
@@ -1256,7 +1340,9 @@ class ConferenceApp:
                         "motion_tables_known": ([self._motion_tag]
                                                 + sorted(t for t in self._motion_known if t != self._motion_tag)
                                                 if self._motion_tag is not None else []),
-                        "audio": "opus-relay", "bundle": self.args.bundle})
+                        "audio": "p2p-opus" if isinstance(self.relay, P2PVoice) else "opus-relay",
+                        "voice_p2p": VOICE_P2P_VERSION, "hear": self.args.hear or "",
+                        "bundle": self.args.bundle})
         peer.send_ctrl(self._state_msg())
         peer.send_reference(self._ref_set_id, self.reference_jpegs)
         if self.sender is not None:
@@ -1657,8 +1743,11 @@ class ConferenceApp:
         if r is None:
             return
         for data in messages:
-            if r.codec.on_message(data):            # a packet or a bundle
+            codes = r.codec.on_message(data)
+            if codes:                               # a packet or a bundle
                 r.last_motion_at = time.perf_counter()
+                if r.voice_rx is not None:          # the peer-to-peer voice waits for the face
+                    r.voice_rx.note_face(capture_clock_ms(), codes[0].t_ms)
                 rec = self.recorder
                 if rec is not None:
                     rec.motion(pid, data)
@@ -2438,12 +2527,11 @@ def parse_args(argv=None):
                         "gagavatar or lam (neural, need their weights)")
     g.add_argument("--device", default=None,
                    help="Device for the renderer, e.g. cuda or cpu (default: its own choice)")
-    # Off by default since 14 Dec 2026: on our own webcam clip and on a public one, the corrected mouth
-    # stayed nearly shut while the speaker talked (side-by-side renders), although it scored better on
-    # lip-point distance in the 11 Dec evaluation (paper/results/04_map.md).
-    g.add_argument("--lip-correction", action=argparse.BooleanOptionalAction, default=False,
+    # On by default (11 Dec). Off for a few hours on 14 Dec 2026 after offline renders on an old 10 fps clip showed
+    # a too-closed mouth; in live side-by-side checks the user then chose map v3c with it on (panel C).
+    g.add_argument("--lip-correction", action=argparse.BooleanOptionalAction, default=True,
                    help="correct the mouth values you send so that your drawn lips follow your own "
-                        "(needs the calibration; weights/lip_refine.npz). Off by default: it closed the mouth too much")
+                        "(needs the calibration; weights/lip_refine.npz; on by default)")
     g.add_argument("--calibrate", action=argparse.BooleanOptionalAction, default=True,
                    help="Send expression relative to your neutral face, measured on the first "
                         "reference frame (on by default; --no-calibrate sends raw blendshapes)")
@@ -2523,6 +2611,11 @@ def parse_args(argv=None):
     g.add_argument("--opus-enrol-kbps", type=float, default=64.0,
                    help="Opus bitrate until the translation server has learnt your voice (the first ~15 s "
                         "of speech, at most 60 s), for a closer voice clone; 0 = off")
+    g.add_argument("--voice-path", choices=["relay", "p2p"], default="relay",
+                   help="How voices travel: `relay` = through the relay server (needed for translation), "
+                        "`p2p` = straight to the others on the face's channel, no server and no "
+                        "translation (lower delay, voice and face arrive together; everyone hears "
+                        "original voices)")
     g.add_argument("--voice-transport", choices=["rtc", "ws"], default="rtc",
                    help="How voice reaches the server: `rtc` = WebRTC datachannel over "
                         "UDP (falls back to the WebSocket), `ws` = WebSocket only "
@@ -2680,6 +2773,9 @@ def complete_args(args) -> int:
     args.relay = args.relay or DEFAULT_SERVER
     args.speaks = args.speaks or "en"
     args.hear = args.hear or ""
+    if getattr(args, "voice_path", "relay") == "p2p" and args.hear:
+        print(f"note: --voice-path p2p carries original voices only; ignoring --hear {args.hear}")
+        args.hear = ""
     if args.preview_self is None:
         args.preview_self = True
     if args.avatar:

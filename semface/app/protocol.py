@@ -9,9 +9,10 @@ Two payload families, each self-describing by its first byte:
   'B' blob   — one chunk of the reference-frame set (several JPEGs), on the
                reliable, ordered blob channel.
 
-Audio is not carried on these datachannels: it goes through the relay server
-as Opus (see audio_relay.py), stamped with the same `t_ms` capture clock as
-the motion packets. All integers are little-endian.
+Voice: through the relay server as Opus (audio_relay.py) when it is to be
+translated; without translation, as 'O' messages on the motion channel
+(voice_p2p.py, since 15 Dec 2026). Either way it is stamped with the same
+`t_ms` capture clock as the motion packets. All integers are little-endian.
 
 Reference set ("enrollment") framing, version 2:
 

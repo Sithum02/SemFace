@@ -9,8 +9,8 @@ The whole system works: face, voice, live translation and the app. Two laptops c
 | Part | What is used now | Where |
 |---|---|---|
 | Face code | 52 face movements + head pose, relative to the resting face, arithmetic-coded (format 'R') | `semface/code/` |
-| Face movements → 3D head | **map v2 again since 14 Dec** (the 8–10 Dec map, fitted through the renderer; user's choice for the demo). v3c (mouth tuned on real lips, blinks on real eyelids, 11 Dec) is kept as `gagavatar_synth_v3c.npz` | `weights/arkit_to_flame/gagavatar_synth.npz` (in git) |
-| Lip correction | the sender adjusts the mouth values it sends until the drawn lips go where its own lips are. **Off by default since 14 Dec** (`--lip-correction` turns it on): in side-by-side renders it kept the mouth nearly shut while talking | `semface/code/lip_refine.py`, `weights/lip_refine.npz` (in git) |
+| Face movements → 3D head | map v3c: fitted through the renderer, then its mouth on real lips and its blinks on real eyelids (the user's choice in live checks on 14 Dec, with the lip correction; v2 and the v2e hybrid are kept beside it) | `weights/arkit_to_flame/gagavatar_synth.npz` (in git) |
+| Lip correction | the sender adjusts the mouth values it sends until the drawn lips go where its own lips are (on by default; `--no-lip-correction` turns it off) | `semface/code/lip_refine.py`, `weights/lip_refine.npz` (in git) |
 | 3D head | GAGAvatar, from one photo | `semface/render/` |
 | Refiner | our 3.1 M-parameter network ("base5"), distilled from GAGAvatar's 48.7 M. The average of two training runs, v5 and v6 | `weights/refiner/student_base.pt` (not in git) |
 | Personal refiner | the same, fine-tuned on one person's photo (optional) | `weights/personal/` (private, never in git) |
@@ -27,7 +27,7 @@ The whole system works: face, voice, live translation and the app. Two laptops c
 |---|---|
 | Face data rate | 5.2 kbps at 25 fps, 5.7 at 30; about 15 kbps with all network headers. The photo (about 30 KB) goes once |
 | Drawing a face | about 20 ms on an RTX 2050 (4 GB), about 14 ms on an RTX 4060 laptop |
-| Face delay, no translation | about 110 ms |
+| Face delay, no translation | about 110 ms. Real voice peer to peer with the face (`-Audio`, 15 Dec): voice ~130 ms, face ~115 ms on one laptop (before: through a relay, 0.56–1.66 s in the 14 Dec call) |
 | Translated voice, heard after | about 6.5 s (one person talking), 7.5–8.5 s (both talking). The face waits for the voice |
 | Refiner against GAGAvatar's own (PSNR / identity) | 31.2 dB / 0.93 on held-out test people, 29.0 / 0.92 on unseen faces |
 | Blinks: avatar's eyelids against the real ones | correlation 0.93 |

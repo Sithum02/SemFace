@@ -3,7 +3,8 @@
 # The host laptop runs tools\call_host.ps1, which prints this command with its IP.
 #   powershell -ExecutionPolicy Bypass -File C:\semface_kit\repo\tools\call_guest.ps1 -Server 192.168.43.20
 #   powershell -ExecutionPolicy Bypass -File tools\call_guest.ps1 -Server 192.168.43.20   (in a plain repo checkout)
-#   ... -Audio                       plain audio through the host's relay (use headphones)
+#   ... -Audio                       real voices, peer to peer with the face (no server; use headphones)
+#   ... -Audio -RelayVoice           real voices the old way, through the host's relay (host: -Audio -RelayVoice)
 #   ... -Audio -Hear en              translated audio (the host started with -Relay)
 #   ... -Teacher                     GAGAvatar's own refiner: sharper, ~24 fps on the RTX 4060 (fp32 there)
 #   ... -Transport relay             skip the direct link (a network that drops UDP between the laptops)
@@ -15,7 +16,7 @@
 #      or make your own with  .\.venv\Scripts\python.exe -m train.refiner.personalize --reference <photo> --name NAME
 #   2. kit\refs\NAME_tracked.pt (+ NAME_refiner.pt)          the kit: .venv, refs\, torch_home\ and repo\ side by side
 #   -Avatar can also be a path to a tracked .pt file.
-param([Parameter(Mandatory = $true)][string]$Server, [switch]$Audio, [string]$Avatar = "s42",
+param([Parameter(Mandatory = $true)][string]$Server, [switch]$Audio, [switch]$RelayVoice, [string]$Avatar = "s42",
       [string]$Name = "Guest", [string]$Room = "fyp", [switch]$Teacher,
       [string]$Hear = "original", [string]$Speaks = "en",
       [ValidateSet("auto", "direct", "relay")][string]$Transport = "auto",
@@ -60,8 +61,11 @@ $a = @("-m", "semface.app.client", "--room", $Room, "--name", $Name, "--renderer
        "--avatar", $avatarPt, "--signaling", "ws://${Server}:8765/ws", "--stun", "--ice-ip", $prefix,
        "--transport", $Transport)
 if ($Lobby) { $a += "--lobby" }
-if ($Audio) { $a += @("--relay", "ws://${Server}:8770/v1/conf", "--voice-transport", "ws", "--speaks", $Speaks, "--hear", $Hear) }
-else { $a += "--no-audio" }
+if ($Audio -and ($RelayVoice -or ($Hear -ne "original"))) {
+  $a += @("--relay", "ws://${Server}:8770/v1/conf", "--voice-transport", "ws", "--speaks", $Speaks, "--hear", $Hear)
+} elseif ($Audio) {
+  $a += @("--voice-path", "p2p", "--speaks", $Speaks)      # straight to the host with the face, no relay
+} else { $a += "--no-audio" }
 $student = Join-Path $repo "weights\refiner\student_base.pt"
 if ((-not $Teacher) -and (Test-Path $student)) { $a += @("--refiner-ckpt", $student) }
 elseif (-not $Teacher) {
