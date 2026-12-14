@@ -34,7 +34,7 @@ The whole system works: face, voice, live translation and the app. Two laptops c
 | Lips: avatar's against the real ones | correlation 0.85 (0.74 without the lip correction), mouth opening 0.95 |
 | Speech recognition, word errors | English 6.8 %, Spanish 5.4 %, French 11.6 % |
 | Translation of live phrases, 6 directions | BLEU 27.0, chrF++ 54.4 |
-| Relay GPU memory | 12.6 GB on one GPU |
+| Relay GPU memory | about 17 GB since the language check (12 Dec): `relay_call.sh` reserves voice 8.8, translation and lips 4.6, listening and language check 4.0 GB; fits one 24 GB GPU or is split over two |
 | Tests | 665 pass, 4 skipped |
 
 Tested on 11 December:
@@ -50,7 +50,7 @@ Tested on 11 December:
 ## Rules
 
 - **Never in git, never on the server or Kaggle:** `weights/personal/`, recordings of people, `outputs/`.
-- **The relay takes 12.6 GB on shared GPUs.** `call_host.ps1 -Relay` stops it after the call. By hand, on the server: `bash ~/semface/tools/relay_call.sh stop`.
+- **The relay takes about 17 GB on shared GPUs.** `call_host.ps1 -Relay` stops it after the call. By hand, on the server: `bash ~/semface/tools/relay_call.sh stop`.
 - **Keep the laptop's GPU free during a call.**
 - **After changing server code:** copy the changed files to `~/semface` on the server, and restart the relay.
 - **The motion tables must match on both laptops** (`semface/code/tables/`): both run `git pull` before a call.
