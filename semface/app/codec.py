@@ -436,7 +436,7 @@ class ReceiverCodec:
         return self.avatar is not None
 
     def set_reference(self, frames: list[np.ndarray], tracked: Optional[dict] = None,
-                      refiner: Optional[bytes] = None) -> None:
+                      refiner: Optional[bytes] = None, mapping: Optional[bytes] = None) -> None:
         """Build the avatar from the peer's reference frames (RGB uint8).
 
         With `tracked` (the sender's own GAGAvatar_track result, see
@@ -467,6 +467,11 @@ class ReceiverCodec:
                     self.renderer.attach_student(avatar, refiner)
                 except ValueError as exc:
                     log.warning("ignoring the peer's personal refiner: %s", exc)
+            if mapping is not None and hasattr(self.renderer, "attach_mapping"):
+                try:
+                    self.renderer.attach_mapping(avatar, mapping)
+                except ValueError as exc:
+                    log.warning("ignoring the peer's personal map: %s", exc)
             if self.background is not None and hasattr(self.renderer, "set_background"):
                 self.renderer.set_background(avatar, self.background)
         self.avatar, self.reference_frames = avatar, frames
@@ -844,14 +849,31 @@ def split_reference_items(items: list[bytes]) -> tuple[list[bytes], Optional[dic
                 log.warning("ignoring the tracked avatar: %s", exc)
         elif is_refiner_item(item):
             refiner = bytes(item)
+        elif _is_map_item(item):
+            continue                                # see map_item_of
         else:
             jpegs.append(item)
     return jpegs, tracked, refiner
 
 
+def _is_map_item(data: bytes) -> bool:
+    from semface.code.map_wire import is_map_item
+    return is_map_item(bytes(data[:8]))
+
+
+def map_item_of(items: list[bytes]) -> Optional[bytes]:
+    """The sender's personal ARKit->FLAME map in a received reference set
+    (semface.code.map_wire, b"SFMP"; fitted on a video of them,
+    train/personal/real_face.py), or None. About 25 KB, once."""
+    for item in items:
+        if _is_map_item(item):
+            return bytes(item)
+    return None
+
+
 __all__ = [
     "TRACK_LOCK", "track_outside_render", "normalize_tracked", "load_tracked_avatar", "pack_tracked_avatar", "unpack_tracked_avatar",
-    "is_tracked_item", "split_reference_set", "split_reference_items", "is_refiner_item", "TRACKED_MAGIC",
+    "is_tracked_item", "split_reference_set", "split_reference_items", "is_refiner_item", "map_item_of", "TRACKED_MAGIC",
     "SenderCodec", "ReceiverCodec", "MouthTrack", "merge_mouth", "to_display_bgr",
     "make_renderer", "make_tracker", "encode_packet", "decode_packet", "decode_mouth",
     "PACKET_MAGIC", "BUNDLE_MAGIC", "RBUNDLE_MAGIC", "RENDERERS", "TRACKERS", "FLAG_NO_FACE", "FLAG_KEYFRAME",

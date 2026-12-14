@@ -66,7 +66,8 @@ from .expression import GAIN_RANGE, ExpressionShaper, IdleMotion
 from .codec import (RENDERERS, TRACK_LOCK, TRACKERS, ReceiverCodec, SenderCodec, calibration_from_images,
                     decode_reference_jpeg, encode_reference_image, load_reference_rgb,
                     load_tracked_avatar, make_renderer, make_tracker, normalize_tracked,
-                    pack_tracked_avatar, split_reference_items)
+                    map_item_of, pack_tracked_avatar, split_reference_items)
+from .denoise import DEFAULT_DENOISER, DENOISER_LABELS, DENOISERS
 from .media import (AVSync, CameraReader, ClockSync, FramePacer, LatestSlot, MicReader, RateMeter,
                     SpeakerMixer, VideoFileReader, capture_clock_ms, clock_ms_at, grab_video_frames,
                     WavMic, WavSpeaker, list_devices, probe_input_rate, render_aim)
@@ -379,6 +380,13 @@ class ConferenceApp:
         aec, ns = getattr(args, "aec", None), getattr(args, "noise_suppression", None)
         self.aec_on = bool(prefs.get("aec", True)) if aec is None else bool(aec)
         self.ns_on = bool(prefs.get("noise_suppression", True)) if ns is None else bool(ns)
+        # Which suppressor (denoise.py): RNNoise by default since 14 Dec 2026 (rain and street noise got through
+        # the classic, stationary one). The command line wins, else the saved setting; "off" = no suppression.
+        kind = getattr(args, "denoise", None)
+        if kind == "off":
+            self.ns_on, kind = False, None
+        saved = prefs.get("denoise")
+        self.denoise_kind = kind or (saved if saved in DENOISERS and saved != "off" else DEFAULT_DENOISER)
         agc = getattr(args, "agc", None)                # automatic microphone volume
         self.agc_on = bool(prefs.get("agc", True)) if agc is None else bool(agc)
         self.dsp: Optional[VoiceProcessor] = None
@@ -419,6 +427,9 @@ class ConferenceApp:
             self.my_refiner = to_bytes(load_student(args.my_refiner))
             print(f"  personal refiner: {os.path.basename(args.my_refiner)} "
                   f"({len(self.my_refiner) / 1e6:.1f} MB, sent once with your reference)")
+        # Your personal ARKit->FLAME map (train/personal/real_face.py, fitted on a video of you): sent once
+        # (~25 KB) so peers move your avatar the way your face moves. --my-map, or map.npz beside --avatar.
+        self.my_map: Optional[bytes] = self._load_my_map(args)
         if args.avatar:
             self.tracked_avatar = load_tracked_avatar(args.avatar)
             self.reference_rgb = [self.tracked_avatar["image"]]
@@ -521,10 +532,33 @@ class ConferenceApp:
         self.sender.calibration = calib
         print(f"  neutral calibration: {'from the first reference frame' if calib else 'off (no face found)'}")
 
+    @staticmethod
+    def _load_my_map(args, avatar_path: Optional[str] = None) -> Optional[bytes]:
+        """map_wire bytes of your personal map: --my-map, else map.npz beside the avatar; None if neither."""
+        path = getattr(args, "my_map", None)
+        if path in (None, "auto"):
+            avatar = avatar_path or getattr(args, "avatar", None)
+            path = os.path.join(os.path.dirname(avatar), "map.npz") if avatar else None
+            if not (path and os.path.exists(path)):
+                return None
+        elif path == "none":
+            return None
+        try:
+            from semface.code.arkit_to_flame import ArkitToFlame
+            from semface.code.map_wire import to_bytes as map_bytes
+            data = map_bytes(ArkitToFlame.load(path))
+        except Exception as exc:
+            log.warning("could not load your personal map %s: %s", path, exc)
+            return None
+        print(f"  personal map: {path} ({len(data) / 1e3:.0f} KB, sent once with your reference)")
+        return data
+
     def _encode_references(self, frames: list) -> list:
         """The reference set as sent: JPEG frames, plus the tracked avatar
-        when there is one (codec.pack_tracked_avatar)."""
-        extra = (self.tracked_avatar is not None) + (self.my_refiner is not None)
+        when there is one (codec.pack_tracked_avatar), your personal refiner
+        and your personal map."""
+        extra = ((self.tracked_avatar is not None) + (self.my_refiner is not None)
+                 + (self.my_map is not None))
         jpegs = [encode_reference_image(f, max_dim=self.args.reference_max_dim,
                                         quality=self.args.reference_quality,
                                         fmt=getattr(self.args, "reference_format", "jpeg"))
@@ -533,6 +567,8 @@ class ConferenceApp:
             jpegs.append(pack_tracked_avatar(self.tracked_avatar))
         if self.my_refiner is not None:
             jpegs.append(self.my_refiner)
+        if self.my_map is not None:
+            jpegs.append(self.my_map)
         return jpegs
 
     def _should_track(self) -> bool:
@@ -623,12 +659,22 @@ class ConferenceApp:
                     chunk_samples=int(rate * MIC_CHUNK_MS / 1000),
                     device=self.args.input_device, sample_rate=rate)
             self.relay.mic_rate = rate
-            self.dsp = VoiceProcessor(rate, SAMPLE_RATE, aec=self.aec_on, ns=self.ns_on, agc=self.agc_on)
+            self.dsp = self._new_dsp(rate)
             self.mic.start()
             print(f"  mic: {self.mic.name} @ {self.mic.sample_rate} Hz, "
                   f"{MIC_CHUNK_MS} ms chunks, echo cancellation {'on' if self.aec_on else 'off'}, "
-                  f"noise suppression {'on' if self.ns_on else 'off'}, "
+                  f"noise suppression {self.dsp.denoise if self.ns_on else 'off'} "
+                  f"({self.dsp.latency_ms:.0f} ms), "
                   f"automatic volume {'on' if self.agc_on else 'off'}")
+
+    def _new_dsp(self, rate: int) -> VoiceProcessor:
+        """The mic's echo canceller, noise suppressor and automatic gain (dsp.VoiceProcessor)."""
+        dsp = VoiceProcessor(rate, SAMPLE_RATE, aec=self.aec_on, ns=self.ns_on, agc=self.agc_on,
+                             denoise=self.denoise_kind)
+        if dsp.denoise_notice:
+            print(f"  {dsp.denoise_notice}")
+            self._notices.put(dsp.denoise_notice)
+        return dsp
 
     def _on_played(self, block: np.ndarray):
         """Speaker thread: what was just played, for the echo canceller."""
@@ -1064,7 +1110,7 @@ class ConferenceApp:
                 codec = self._new_codec()
                 codec.background = backgrounds.make(self.background)     # yours, as the others draw it
                 codec.set_reference(self.reference_rgb, tracked=self.tracked_avatar,
-                                    refiner=self.my_refiner)
+                                    refiner=self.my_refiner, mapping=self.my_map)
                 self.self_codec = codec
         except Exception as exc:
             self._notices.put(f"Can't preview your avatar: {exc}")
@@ -1112,6 +1158,7 @@ class ConferenceApp:
                 self.tracked_avatar = (self._track_own_reference(frames[0])
                                        if self._should_track() else None)
                 self.args.avatar = None
+                self.my_map = None                  # fitted to the old face too
                 if self.my_refiner is not None:     # it was fitted to the old face
                     self.my_refiner = None
                     self._notices.put("Personal refiner off: it belongs to your previous reference")
@@ -1158,11 +1205,13 @@ class ConferenceApp:
                 refiner = to_bytes(load_student(refiner_path))
             with self._ref_lock:
                 self.tracked_avatar, self.my_refiner = tracked, refiner
+                self.my_map = self._load_my_map(argparse.Namespace(my_map="auto", avatar=tracked_path))
                 self.reference_rgb = [tracked["image"]]
                 self.args.avatar, self.args.my_refiner = tracked_path, refiner_path
                 jpegs = self._encode_references(self.reference_rgb)
                 if self.self_codec is not None:
-                    self.self_codec.set_reference(self.reference_rgb, tracked=tracked, refiner=refiner)
+                    self.self_codec.set_reference(self.reference_rgb, tracked=tracked, refiner=refiner,
+                                                  mapping=self.my_map)
                 if self.loop is not None:
                     self.loop.call_soon_threadsafe(self._publish_reference, jpegs)
                 else:
@@ -1198,9 +1247,10 @@ class ConferenceApp:
                 return                              # an even newer set has arrived
             try:
                 jpegs, tracked, refiner = split_reference_items(images)
+                mapping = map_item_of(images)
                 frames = [decode_reference_jpeg(j) for j in jpegs]
                 t0 = time.perf_counter()
-                remote.codec.set_reference(frames, tracked=tracked, refiner=refiner)
+                remote.codec.set_reference(frames, tracked=tracked, refiner=refiner, mapping=mapping)
             except Exception as exc:
                 remote.status = f"avatar failed: {exc}"
                 log.warning("[%s] %s", remote.name, remote.status)
@@ -1558,8 +1608,7 @@ class ConferenceApp:
         if old is not None:
             old.close()
         self.relay.set_mic_rate(rate)
-        self.dsp = VoiceProcessor(rate, SAMPLE_RATE, aec=self.aec_on, ns=self.ns_on,
-                                  agc=self.agc_on)      # a new echo path
+        self.dsp = self._new_dsp(rate)                  # a new echo path
         self.mic = mic
         mic.start()
         self.args.input_device = device
@@ -1605,7 +1654,12 @@ class ConferenceApp:
                          hint="Stops the others hearing themselves through your speakers. "
                               "You can turn it off when you wear headphones.", section="Audio"),
                        F("noise_suppression", "Noise suppression", "check", self.ns_on,
-                         hint="Turns down steady background noise like fans and hum.", section="Audio"),
+                         hint="Turns down background noise: rain, traffic, wind, fans, hum.", section="Audio"),
+                       F("denoise", "Noise suppression type", "choice", self.denoise_kind,
+                         tuple((k, DENOISER_LABELS[k]) for k in DENOISERS if k != "off"),
+                         hint="Strong (RNNoise) removes changing noise like rain and traffic and adds 10 ms. "
+                              "Strongest (DeepFilterNet) needs more CPU. Light removes only steady noise.",
+                         section="Audio"),
                        F("agc", "Automatic microphone volume", "check", self.agc_on,
                          hint="Makes a quiet microphone loud enough, for the others and for the translation.",
                          section="Audio")]
@@ -1654,6 +1708,13 @@ class ConferenceApp:
             self.set_speaker(value)
         elif key == "test_sound":
             self._chime("test", force=True)
+        elif key == "denoise":
+            self.denoise_kind = str(value)
+            dsp = self.dsp
+            notice = dsp.set_denoise(self.denoise_kind) if dsp is not None else None
+            if notice:
+                self._notices.put(notice)
+            self._pending_prefs["denoise"] = self.denoise_kind
         elif key in ("aec", "noise_suppression", "agc"):
             on = bool(value)
             if key == "aec":
@@ -2069,12 +2130,13 @@ class ConferenceApp:
         dsp = self.dsp
         if dsp is None:
             return ""
+        denoise = f", denoise {dsp.denoise}" if dsp.ns else ""
         if not dsp.aec:
-            return ", echo cancel off" + (", denoise on" if dsp.ns else "")
+            return ", echo cancel off" + denoise
         delay = dsp.delay_ms
         echo = (f", echo cut {dsp.erle_db:.0f} dB (delay {delay:.0f} ms)" if delay is not None
                 else ", echo cancel waiting for speech")
-        return echo + (", denoise on" if dsp.ns else "")
+        return echo + denoise
 
     def _update_speaker(self) -> Optional[str]:
         """The peer in the spotlight: the loudest talker, held for a moment so
@@ -2479,6 +2541,10 @@ def parse_args(argv=None):
     p.add_argument("--my-refiner", default=None, metavar="PT",
                    help="Your personal refiner (train/refiner/personalize.py, made with the same "
                         "--avatar): sent once (~3 MB) so peers draw your face with it")
+    p.add_argument("--my-map", default="auto", metavar="NPZ",
+                   help="Your personal ARKit->FLAME map (train/personal/real_face.py): sent once (~25 KB) so "
+                        "peers move your avatar like your face. auto (default): map.npz beside --avatar, if "
+                        "there is one; none: never")
     p.add_argument("--send-tracked", action=argparse.BooleanOptionalAction, default=None,
                    help="Track your reference here and send the result, so receivers need no "
                         "tracker (default: on with --renderer gagavatar)")
@@ -2597,6 +2663,10 @@ def parse_args(argv=None):
                    help="Echo cancellation on the mic (default: the saved setting, else on)")
     g.add_argument("--noise-suppression", action=argparse.BooleanOptionalAction, default=None,
                    help="Noise suppression on the mic (default: the saved setting, else on)")
+    g.add_argument("--denoise", choices=DENOISERS, default=None,
+                   help="Noise suppressor on the mic: rnnoise (default; rain, traffic, wind; +20 ms), "
+                        "deepfilter (not ready: failed the 15 Dec check), classic (steady noise only), off "
+                        "(default: the saved setting, else rnnoise)")
     g.add_argument("--agc", action=argparse.BooleanOptionalAction, default=None,
                    help="Automatic microphone volume (default: on, or your last choice)")
     g.add_argument("--relay", "--translate-server", default=None, metavar="URL",

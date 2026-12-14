@@ -271,7 +271,21 @@ class GAGAvatarRenderer:
         if code.no_face and avatar.state.get("last") is not None:
             return avatar.state["last"]
         self.load()
-        return self.render_flame(avatar, code_to_flame(code, self._mapping))
+        return self.render_flame(avatar, code_to_flame(code, avatar.state.get("mapping") or self._mapping))
+
+    def attach_mapping(self, avatar: Avatar, mapping) -> None:
+        """Drive this avatar through its own ARKit->FLAME map (a person's map fitted on a video of them,
+        train/personal/real_face.py): an ArkitToFlame, a .npz path, or semface.code.map_wire bytes.
+        None goes back to the renderer's map."""
+        if mapping is not None and not callable(mapping):
+            from semface.code.arkit_to_flame import ArkitToFlame
+            if isinstance(mapping, (bytes, bytearray, memoryview)):
+                from semface.code.map_wire import from_bytes
+                mapping = from_bytes(bytes(mapping))
+            else:
+                mapping = ArkitToFlame.load(mapping)
+        avatar.state["mapping"] = mapping
+        avatar.meta["personal_map"] = mapping is not None
 
     def render_flame(self, avatar: Avatar, flame_params: Mapping[str, Any]) -> np.ndarray:
         img = self.render_flame_tensor(avatar, flame_params)

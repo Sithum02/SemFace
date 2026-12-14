@@ -45,7 +45,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from semface.app.codec import (RENDERERS, ReceiverCodec, decode_reference_jpeg,  # noqa: E402
-                               make_renderer, split_reference_items)
+                               make_renderer, map_item_of, split_reference_items)
 from semface.app.media import VideoPlayout, render_aim  # noqa: E402
 from semface.app.recording import SELF, CallRecording, audio_playhead  # noqa: E402
 
@@ -235,7 +235,7 @@ class Replayer:
         try:
             jpegs, tracked, refiner = split_reference_items(images)
             frames = [decode_reference_jpeg(j) for j in jpegs]
-            f.codec.set_reference(frames, tracked=tracked, refiner=refiner)
+            f.codec.set_reference(frames, tracked=tracked, refiner=refiner, mapping=map_item_of(images))
             f.status = ""
         except Exception as exc:
             f.status = f"avatar failed: {exc}"

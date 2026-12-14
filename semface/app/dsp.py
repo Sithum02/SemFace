@@ -1031,11 +1031,19 @@ class VoiceProcessor:
 
     ``aec`` and ``ns`` may be flipped from any thread at any time; they are
     read once per 10 ms hop. Both stages share one STFT, so the latency and
-    the output stream stay continuous whatever the toggles."""
+    the output stream stay continuous whatever the toggles.
+
+    ``denoise`` picks the noise suppressor (denoise.py): "classic" (the
+    stationary MCRA/Wiener stage of the shared STFT, the default here),
+    "rnnoise" or "deepfilter" (a neural suppressor after the echo canceller,
+    whose own NS stage then stays off). ``ns`` still switches noise
+    suppression as a whole; a neural one is bypassed with its delay kept, so
+    the stream stays continuous. A neural one that is not installed falls
+    back to "classic"; ``denoise_notice`` then says why."""
 
     def __init__(self, mic_rate: int, far_rate: int = 24000, *, aec: bool = True,
                  ns: bool = True, ns_strength: float = 1.0, filter_ms: float = 150.0,
-                 max_delay_ms: float = 400.0, agc: bool = False):
+                 max_delay_ms: float = 400.0, agc: bool = False, denoise: str = "classic"):
         self.echo = EchoCanceller(mic_rate, far_rate, filter_ms=filter_ms,
                                   max_delay_ms=max_delay_ms)
         self.gain = AutoGain(mic_rate)
@@ -1043,6 +1051,27 @@ class VoiceProcessor:
         self.echo._ns_strength = float(ns_strength)
         self.aec = bool(aec)
         self.ns = bool(ns)
+        self._denoiser = None
+        self.denoise = "classic"
+        self.denoise_notice: Optional[str] = None
+        self._swap_lock = threading.Lock()
+        self.set_denoise(denoise)
+
+    def set_denoise(self, kind: str) -> Optional[str]:
+        """Switch the noise suppressor (any thread). Returns a notice if it fell back to "classic"."""
+        from .denoise import make_denoiser
+        kind = (kind or "classic").lower()
+        if kind == "off":                           # "off" is ns=False; the method stays as it was
+            self.ns = False
+            return None
+        den, notice = make_denoiser(kind, self.mic_rate)
+        with self._swap_lock:
+            old, self._denoiser = self._denoiser, den
+            self.denoise = kind if (den is not None or kind == "classic") else "classic"
+            self.denoise_notice = notice
+        if old is not None and hasattr(old, "close"):
+            old.close()
+        return notice
 
     @property
     def mic_rate(self) -> int:
@@ -1052,7 +1081,13 @@ class VoiceProcessor:
         self.echo.far(pcm)
 
     def process(self, mic: np.ndarray) -> np.ndarray:
-        y = self.echo._run(mic, bool(self.aec), bool(self.ns))
+        with self._swap_lock:
+            den = self._denoiser
+        ns = bool(self.ns)
+        y = self.echo._run(mic, bool(self.aec), ns and den is None)
+        if den is not None:
+            den.bypass = not ns
+            y = den.process(y)
         if not self.agc:
             return y
         return self.gain.process(y, hold=bool(self.aec and self.echo._path.far_active))
@@ -1067,17 +1102,23 @@ class VoiceProcessor:
 
     @property
     def latency_ms(self) -> float:
-        return self.echo.latency_ms
+        den = self._denoiser
+        return self.echo.latency_ms + (den.latency_ms if den is not None else 0.0)
 
     @property
     def latency_samples(self) -> float:
-        return self.echo.latency_samples
+        den = self._denoiser
+        return self.echo.latency_samples + (den.latency_samples if den is not None else 0.0)
 
     def stats(self) -> dict:
         s = self.echo.stats()
-        s.update(aec=self.aec, ns=self.ns, agc=self.agc, gain_db=round(self.gain.gain_db, 1))
+        s.update(aec=self.aec, ns=self.ns, agc=self.agc, gain_db=round(self.gain.gain_db, 1),
+                 denoise=self.denoise, latency_ms=round(self.latency_ms, 2))
         return s
 
     def reset(self) -> None:
         self.gain.reset()
         self.echo.reset()
+        den = self._denoiser
+        if den is not None:
+            den.reset()
