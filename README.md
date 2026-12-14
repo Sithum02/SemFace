@@ -37,7 +37,7 @@ mic ─────────────────────→ speech �
 |---|---|---|
 | Face tracker | MediaPipe | no |
 | Face movements → 3D head | linear map to FLAME | **yes**, through the renderer itself, then on real lips |
-| Lip correction, on the sender | small network on the tracked lip points | **yes** (off by default since 14 Dec: it closed the mouth too much) |
+| Lip correction, on the sender | small network on the tracked lip points | **yes** |
 | 3D head | GAGAvatar | no |
 | Refiner (makes the drawn head look real) | 3.1 M-parameter network | **yes**: distilled from GAGAvatar's 48.7 M-parameter one on up to 13,000 faces |
 | Speech → text | Whisper large-v3-turbo | no (the streaming around it is ours) |
