@@ -52,6 +52,7 @@ class Tile:
     badge: str = ""                      # chip in the top-left corner
     badge_color: str = ""                # "" = the theme's accent
     caption: str = ""                    # translated speech, above the name
+    warning: str = ""                    # authenticity: a red banner across the tile (authenticity.py)
     key: str = ""                        # stable id: "" for you, else the peer id
     is_self: bool = False
     muted: bool = False                  # their microphone is off
@@ -247,6 +248,24 @@ def _paint_caption(p: QPainter, text: str, r: QRectF, bottom: float):
               line, font, th.MEDIA_TEXT, Qt.AlignCenter)
 
 
+def _paint_warning(p: QPainter, text: str, r: QRectF):
+    """Authenticity warning: a red banner across the top of the tile, on top of everything."""
+    k = max(0.6, min(1.4, r.width() / 640.0))
+    h = 54 * k
+    band = QRectF(r.left() + 10 * k, r.top() + 10 * k, r.width() - 20 * k, h)
+    p.save()
+    p.setPen(Qt.NoPen)
+    p.setBrush(_alpha(th.RED, 235))
+    p.drawRoundedRect(band, 10 * k, 10 * k)
+    f = QFont(p.font())
+    f.setPixelSize(max(11, int(15 * k)))
+    f.setBold(True)
+    p.setFont(f)
+    p.setPen(QColor("#ffffff"))
+    p.drawText(band.adjusted(10 * k, 0, -10 * k, 0), Qt.AlignCenter | Qt.TextWordWrap, text)
+    p.restore()
+
+
 def _paint_signal(p: QPainter, bars: int, right: float, top: float, scale: float = 1.0):
     color = QColor(th.MEDIA_GREEN if bars >= 3 else th.MEDIA_AMBER if bars == 2 else th.MEDIA_RED)
     w, gap = 4 * scale, 2.5 * scale
@@ -433,6 +452,8 @@ def paint_tile(p: QPainter, t: Tile, r: QRectF, *, show_stats: bool = False,
 
     if t.caption and not compact:
         _paint_caption(p, t.caption, r, pill.top() - 8)
+    if t.warning:
+        _paint_warning(p, t.warning, r)
     for i, line in enumerate(stats):
         _text(p, QRectF(r.left() + 14, name_y + pill_h + 4 + 17 * i, s - 28, 17), line, stats_font,
               th.MEDIA_AMBER, Qt.AlignLeft | Qt.AlignVCenter, shadow=True)

@@ -63,6 +63,7 @@ from .recording import CallRecorder, default_recording_path
 from .dsp import VoiceProcessor
 from .motion import NaturalMotion, NetworkSimulator
 from .expression import GAIN_RANGE, ExpressionShaper, IdleMotion
+from .authenticity import AuthGuard
 from .codec import (RENDERERS, TRACK_LOCK, TRACKERS, ReceiverCodec, SenderCodec, calibration_from_images,
                     decode_reference_jpeg, encode_reference_image, load_reference_rgb,
                     load_tracked_avatar, make_renderer, make_tracker, normalize_tracked,
@@ -265,6 +266,8 @@ class RemoteState:
     mouth: LevelMeter = field(default_factory=LevelMeter)
     prev_blend: Optional[np.ndarray] = None
     bg: str = "none"                     # the studio background they chose (backgrounds.py)
+    auth_ok: Optional[bool] = None       # their authenticity check: False = someone else drives the face
+    auth_on: Optional[bool] = None       # their check is running (None = an older client that cannot say)
     idle: Optional[IdleMotion] = None    # camera-off presence, while it plays
     idle_at: float = 0.0                 # perf_counter of the last idle render
     voice_now: LevelMeter = field(default_factory=lambda: LevelMeter(release_s=0.08))  # syllable-fast
@@ -463,6 +466,13 @@ class ConferenceApp:
         if self.source is not None:
             print(f"  tracker: {args.tracker}")
             self.sender: Optional[SenderCodec] = SenderCodec(make_tracker(args.tracker))
+            # Authenticity (authenticity.py): is the person at the camera the avatar's owner? Off the capture
+            # path entirely (a worker thread, about once a second), so it adds no delay.
+            self.auth: Optional[AuthGuard] = (AuthGuard(self._on_auth_change)
+                                              if getattr(args, "authenticity", True) else None)
+            if self.auth is not None:
+                self.auth.set_owner(self.reference_rgb[0])
+                self.auth.start()
             self.sender.shaper = self.shaper
             if args.lip_correction:
                 self.sender.lip_refiner = LipRefiner.default()
@@ -727,6 +737,9 @@ class ConferenceApp:
             t0 = time.perf_counter()
             try:
                 payload = self.sender.encode_frame(frame, cap_t_ms, bgr=True)
+                auth = getattr(self, "auth", None)
+                if auth is not None:
+                    auth.offer(frame, getattr(self.sender.tracker, "last_landmarks", None))
             except Exception:
                 # One bad frame must not kill the capture thread (and with it
                 # our video for the rest of the call).
@@ -1166,6 +1179,8 @@ class ConferenceApp:
                 if self.self_codec is not None:
                     self.self_codec.set_reference(frames, tracked=self.tracked_avatar)
                 self.reference_rgb, self.args.reference = frames, paths
+                if getattr(self, "auth", None) is not None:
+                    self.auth.set_owner(frames[0])
                 # Peers belong to the event loop, so the hand-over happens there.
                 if self.loop is not None:
                     self.loop.call_soon_threadsafe(self._publish_reference, jpegs)
@@ -1208,6 +1223,8 @@ class ConferenceApp:
                 self.my_map = self._load_my_map(argparse.Namespace(my_map="auto", avatar=tracked_path))
                 self.reference_rgb = [tracked["image"]]
                 self.args.avatar, self.args.my_refiner = tracked_path, refiner_path
+                if getattr(self, "auth", None) is not None:
+                    self.auth.set_owner(tracked["image"])
                 jpegs = self._encode_references(self.reference_rgb)
                 if self.self_codec is not None:
                     self.self_codec.set_reference(self.reference_rgb, tracked=tracked, refiner=refiner,
@@ -1321,6 +1338,12 @@ class ConferenceApp:
                 r.cam_off = bool(msg.get("cam_off", r.cam_off))
                 r.hand = bool(msg.get("hand", r.hand))
                 was_rec, r.recording = r.recording, bool(msg.get("recording", r.recording))
+                if "auth_on" in msg:
+                    r.auth_on = bool(msg.get("auth_on"))
+                if "auth_ok" in msg:
+                    was_ok, r.auth_ok = r.auth_ok, msg.get("auth_ok")
+                    if r.auth_ok is False and was_ok is not False:
+                        self._notices.put(f"Warning: {r.name}'s face is being driven by someone else")
                 bg = msg.get("bg", r.bg)
                 if bg != r.bg and bg in backgrounds.BACKGROUNDS:
                     r.bg = bg                       # drawn behind their face from now on
@@ -1947,8 +1970,32 @@ class ConferenceApp:
             self._chat_unread = 0
 
     def _state_msg(self) -> dict:
+        auth = getattr(self, "auth", None)
         return {"type": "state", "muted": self.mic_muted, "cam_off": self.cam_paused,
-                "hand": self.hand_raised, "recording": self.recording, "bg": self.background}
+                "hand": self.hand_raised, "recording": self.recording, "bg": self.background,
+                "auth_ok": None if auth is None else auth.state, "auth_on": auth is not None}
+
+    def set_authenticity(self, on: bool):
+        """Start or stop the authenticity check mid-call (More menu, U). Turning it off is visible to the others
+        ("Identity not checked" on your tile), so switching it off cannot hide someone else behind your face."""
+        if self.sender is None:
+            return
+        auth = getattr(self, "auth", None)
+        if on and auth is None:
+            self.auth = AuthGuard(self._on_auth_change)
+            self.auth.set_owner(self.reference_rgb[0])
+            self.auth.start()
+        elif not on and auth is not None:
+            auth.stop()
+            self.auth = None
+        self._send_state()
+
+    def _on_auth_change(self, ok: Optional[bool], score: float):
+        """Authenticity verdict changed (worker thread): tell everyone, and tell you."""
+        log.info("authenticity: %s (similarity %.2f)", {True: "owner", False: "someone else", None: "unknown"}[ok], score)
+        if ok is False:
+            self._notices.put("Your face does not match this avatar: the others see a warning")
+        self._send_state()
 
     def set_background(self, name: str):
         """Your studio background: only its name is sent; everyone (your own
@@ -2229,6 +2276,11 @@ class ConferenceApp:
                 self.send_reaction(action.split(":", 1)[1])
             elif action == "hand":
                 self.toggle_hand()
+            elif action == "auth":
+                on = getattr(self, "auth", None) is None
+                self.set_authenticity(on)
+                win.toast("Authenticity check on" if on else
+                          "Authenticity check off: the others see that your identity is not checked")
             elif action == "captions":
                 self.captions_on = not self.captions_on
                 win.toast("Captions on" if self.captions_on else "Captions off")
@@ -2342,6 +2394,9 @@ class ConferenceApp:
                 C("B", "Light mode" if theme.is_dark() else "Dark mode", "theme", "sun" if theme.is_dark() else "moon")]
         if self.sender is not None and self.source is not None:
             more.append(C("N", "Reset neutral face", "neutral", "neutral"))
+            on = getattr(self, "auth", None) is not None
+            more.append(C("U", f"Authenticity check: {'on' if on else 'off'}", "auth", "check",
+                          "on" if on else "default"))
         controls.append(C("P", "Settings", "settings", "gear", group=2))
         controls.append(C("", "More", "more:menu", "more", group=2, menu=tuple(more)))
         controls.append(C("Q", "Leave call", "leave", "leave", "danger", group=3))
@@ -2441,13 +2496,17 @@ class ConferenceApp:
         if (remote.voice_translated and self.speaker is not None
                 and self.speaker.backlog_ms(remote.peer_id) > 0):
             remote.captions.keep_alive()
-        badge = ""
+        badge, badge_color = "", ui.RED
         if idle and not remote.cam_off:
             badge = "No face · reference frame" if codec.face_lost else "Reference frame"
+        elif remote.auth_on is False:
+            badge, badge_color = "Identity not checked", ui.AMBER
         now = time.monotonic()
         return cv.Tile(title=remote.name, image=image, subtitle=subtitle,
-                       badge=badge, badge_color=ui.RED,
+                       badge=badge, badge_color=badge_color,
                        caption=remote.captions.text() if self.captions_on else "",
+                       warning=("WARNING · This face is being driven by someone else"
+                                if remote.auth_ok is False else ""),
                        status=remote.status or "waiting…",
                        accent=ui.GREEN if codec.ready else ui.AMBER,
                        key=remote.peer_id, muted=remote.muted, cam_off=remote.cam_off,
@@ -2541,6 +2600,9 @@ def parse_args(argv=None):
     p.add_argument("--my-refiner", default=None, metavar="PT",
                    help="Your personal refiner (train/refiner/personalize.py, made with the same "
                         "--avatar): sent once (~3 MB) so peers draw your face with it")
+    p.add_argument("--authenticity", action=argparse.BooleanOptionalAction, default=True,
+                   help="Check that the person at the camera owns the avatar being sent; if not, the others see a "
+                        "warning on your tile (authenticity.py; off the capture path, no added delay)")
     p.add_argument("--my-map", default="auto", metavar="NPZ",
                    help="Your personal ARKit->FLAME map (train/personal/real_face.py): sent once (~25 KB) so "
                         "peers move your avatar like your face. auto (default): map.npz beside --avatar, if "

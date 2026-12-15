@@ -144,6 +144,7 @@ class MediaPipeTracker:
         self._landmarker = api["FaceLandmarker"].create_from_options(api["FaceLandmarkerOptions"](**kwargs))
         self._last_ts = -1
         self.last_lips: Optional[np.ndarray] = None            # the newest frame's lip points (code/lip_refine.py)
+        self.last_landmarks: Optional[np.ndarray] = None       # the newest frame's 478 points, normalised (app/authenticity.py)
         self._make_filters()
 
     # ── public API ───────────────────────────────────────────────────────────
@@ -227,8 +228,10 @@ class MediaPipeTracker:
         if not result.face_landmarks:
             self._make_filters()
             self.last_lips = None
+            self.last_landmarks = None
             return TrackResult(SemanticCode.empty(t32), infer_ms=infer_ms)
         lm = np.array([(p.x, p.y, p.z) for p in result.face_landmarks[0]], np.float32)
+        self.last_landmarks = lm
         blend = categories_to_arkit(result.face_blendshapes[0]) if result.face_blendshapes \
             else np.zeros(52, np.float32)
         M = np.asarray(result.facial_transformation_matrixes[0], np.float64).reshape(4, 4) \
