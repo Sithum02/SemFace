@@ -13,6 +13,8 @@ $kit = Split-Path $repo -Parent
 Set-Location $repo
 
 $py = $Python
+# a checkout outside the kit, on a laptop that has the kit at its usual place: borrow its .venv and torch_home
+if (-not ((Test-Path "$kit\.venv") -or (Test-Path "$repo\.venv")) -and (Test-Path "C:\semface_kit\.venv")) { $kit = "C:\semface_kit" }
 if (-not $py) {
   foreach ($cand in @((Join-Path $repo ".venv\Scripts\python.exe"), (Join-Path $kit ".venv\Scripts\python.exe"))) {
     if (Test-Path $cand) { $py = $cand; break }
@@ -44,7 +46,7 @@ Write-Host "2/4 whole render with the fast refiner..."
 if (Test-Path $student) {
   & $py -W ignore bench\bench_renderer.py --renderer gagavatar --tracked $Avatar --fp16 --frames 300 `
       --refiner-ckpt $student --out "$out\renderer_student_base_fp16.json"
-} else { Write-Warning "no $student: skipped" }
+} else { Write-Warning "no ${student}: skipped" }
 Write-Host "3/4 whole render with GAGAvatar's own refiner, fp16..."
 & $py -W ignore bench\bench_renderer.py --renderer gagavatar --tracked $Avatar --fp16 --frames 300 `
     --out "$out\renderer_teacher_fp16.json"
