@@ -433,6 +433,8 @@ class ConferenceApp:
         # Your personal ARKit->FLAME map (train/personal/real_face.py, fitted on a video of you): sent once
         # (~25 KB) so peers move your avatar the way your face moves. --my-map, or map.npz beside --avatar.
         self.my_map: Optional[bytes] = self._load_my_map(args)
+        self.outfit = "own"                       # the top your avatar wears (render/wardrobe.py)
+        self._undressed: Optional[dict] = None    # your tracked face in its own clothes, while dressed
         if args.avatar:
             self.tracked_avatar = load_tracked_avatar(args.avatar)
             self.reference_rgb = [self.tracked_avatar["image"]]
@@ -1171,6 +1173,7 @@ class ConferenceApp:
                 self.tracked_avatar = (self._track_own_reference(frames[0])
                                        if self._should_track() else None)
                 self.args.avatar = None
+                self.outfit, self._undressed = "own", None
                 self.my_map = None                  # fitted to the old face too
                 if self.my_refiner is not None:     # it was fitted to the old face
                     self.my_refiner = None
@@ -1220,6 +1223,7 @@ class ConferenceApp:
                 refiner = to_bytes(load_student(refiner_path))
             with self._ref_lock:
                 self.tracked_avatar, self.my_refiner = tracked, refiner
+                self.outfit, self._undressed = "own", None
                 self.my_map = self._load_my_map(argparse.Namespace(my_map="auto", avatar=tracked_path))
                 self.reference_rgb = [tracked["image"]]
                 self.args.avatar, self.args.my_refiner = tracked_path, refiner_path
@@ -1243,6 +1247,53 @@ class ConferenceApp:
                 if os.path.basename(tracked_path) == "avatar.pt" else os.path.basename(tracked_path)
             print(f"  avatar: {tracked_path}" + (" with its personal refiner" if refiner else ""))
             self._notices.put(f"You now appear as {name}" + (" (personal refiner)" if refiner else ""))
+        finally:
+            self._ref_changing = False
+
+    def set_outfit(self, name: str):
+        """Wear an outfit from weights/wardrobe ("own": the clothes in your
+        photo). Returns at once; the others get the new picture when ready."""
+        if name == self.outfit:
+            return
+        if self._ref_changing:
+            self._notices.put("Still preparing the previous avatar…")
+            return
+        self._ref_changing = True
+        self._notices.put("Changing outfit…")
+        threading.Thread(target=self._change_outfit, args=(name,), daemon=True).start()
+
+    def _change_outfit(self, name: str) -> Optional[str]:
+        """-> None, or why it failed."""
+        from semface.render import wardrobe
+        try:
+            with self._ref_lock:
+                base = self._undressed or self.tracked_avatar or self._track_own_reference()
+                if base is None:
+                    raise RuntimeError("outfits need the gagavatar renderer and a tracked face")
+                tracked = base
+                if name != "own":
+                    with TRACK_LOCK:
+                        tracked = wardrobe.dressed(self.renderer, base, wardrobe.list_outfits()[name])
+                self.tracked_avatar = tracked
+                self.reference_rgb = [tracked["image"]]
+                jpegs = self._encode_references(self.reference_rgb)
+                if self.self_codec is not None:
+                    self.self_codec.set_reference(self.reference_rgb, tracked=tracked,
+                                                  refiner=self.my_refiner, mapping=self.my_map)
+                self.outfit, self._undressed = name, (None if name == "own" else base)
+                if self.loop is not None and not self.loop.is_closed():
+                    self.loop.call_soon_threadsafe(self._publish_reference, jpegs)
+                else:
+                    self.reference_jpegs = jpegs
+            if self.sender is not None:
+                self.sender.request_keyframe()
+        except Exception as exc:
+            log.warning("could not change the outfit to %s: %s", name, exc)
+            self._notices.put(f"Couldn't change the outfit: {exc}")
+            return str(exc)
+        else:
+            self._notices.put("Outfit changed")
+            return None
         finally:
             self._ref_changing = False
 
@@ -1699,6 +1750,7 @@ class ConferenceApp:
                          tuple((n, backgrounds.label(n)) for n in backgrounds.names()),
                          hint="Everyone sees you in front of it; only its name is sent.",
                          section="Your avatar"),
+                       *self._outfit_fields(F),
                        F("eye_contact", "Eye contact: keep my gaze on the people I talk to", "check",
                          self.shaper.eye_contact,
                          hint="Holds the small eye movements of reading the screen on the viewer; "
@@ -1721,6 +1773,29 @@ class ConferenceApp:
                             hint="Drops 20 % of the motion you receive and adds 0.3–0.6 s stalls, to show "
                                  "Natural motion on and off. Not saved.", section="Demo"))
         return fields
+
+    def _outfit_controls(self, control_type) -> list:
+        """The call bar's Outfit button: a menu of the photos in weights/wardrobe."""
+        from semface.render.wardrobe import list_outfits
+        if not hasattr(getattr(self, "renderer", None), "build_from_tracked"):
+            return []
+        names = list_outfits()
+        entries = [control_type("", label, f"outfit:{name}", "shirt",
+                                "on" if name == self.outfit else "default")
+                   for name, label in (("own", "My own clothes"), *((n, n) for n in names))]
+        if not names:
+            entries.append(control_type("", "Add photos of tops to weights/wardrobe", "outfit:own"))
+        return [control_type("", "Changing…" if self._ref_changing else "Outfit", "outfit:menu", "shirt",
+                             "default" if self.outfit == "own" else "on", group=1, menu=tuple(entries))]
+
+    def _outfit_fields(self, field_type) -> list:
+        from semface.render.wardrobe import list_outfits
+        if not hasattr(getattr(self, "renderer", None), "build_from_tracked"):
+            return []
+        choices = (("own", "My own clothes"), *((n, n) for n in list_outfits()))
+        return [field_type("outfit", "Outfit", "choice", self.outfit, choices,
+                           hint="From the photos in weights/wardrobe. A photo with shoulders "
+                                "frames you wider.", section="Your avatar")]
 
     def _on_setting(self, key: str, value):
         if key == "camera":
@@ -1753,6 +1828,8 @@ class ConferenceApp:
         elif key == "expressiveness":
             self.shaper.gain = float(value) / 100.0
             self._pending_prefs["expressiveness"] = int(value)
+        elif key == "outfit":
+            self.set_outfit(str(value))
         elif key == "background":
             self.set_background(str(value))
             self._pending_prefs["background"] = self.background
@@ -2272,6 +2349,8 @@ class ConferenceApp:
                 self.set_self_view(action.split(":", 1)[1])
             elif action == "avatar":
                 self._choose_avatar(win)
+            elif action.startswith("outfit:"):
+                self.set_outfit(action.split(":", 1)[1])
             elif action.startswith("react:"):
                 self.send_reaction(action.split(":", 1)[1])
             elif action == "hand":
@@ -2357,6 +2436,7 @@ class ConferenceApp:
                               "selfview", "selfview", "on" if self.self_view == "avatar" else "default"))
         controls.append(C("A", "Changing avatar…" if self._ref_changing else "Change avatar",
                           "avatar", "avatar", group=1))
+        controls.extend(self._outfit_controls(C))
         if not self.joined:
             # the green room: get ready, then join
             controls.append(C("P", "Settings", "settings", "gear", group=1))

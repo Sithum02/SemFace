@@ -28,6 +28,8 @@ Distilled mode uses the avatar's personal refiner when present. It otherwise use
 
 Click **Change Portrait** in the preview to select a different image during a meeting. The current avatar stays visible while SemFace prepares the new portrait. Use a clear, front-facing image and allow time for first-time tracking. GAGAvatar uses its reference-image tracker for new photos. Its StyleMatte stage uses Transformers 4.x. [GAGAvatar setup](../../setup/renderer.md)
 
+Choose a top under **Outfit**. The list holds the photos in `weights/wardrobe/` (private, never in git); the file name is the outfit's name. Use a front-facing photo of someone wearing the top. If it shows the shoulders, the avatar is framed wider to fit them; a close crop gives a collar only. The outfit needs `weights/mediapipe/selfie_multiclass_256x256.tflite`, [Google's MediaPipe multiclass selfie segmenter](https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite). In a call, the same choice is in the app's settings under **Your avatar**.
+
 The script uses a physical webcam by default. Pass `--camera 1` to select another device, or `--video clip.mp4` to drive the portrait from a recording. Output is 1280 × 720 at 30 fps using the most recent rendered frame.
 
 ## ElevenLabs cloned voice

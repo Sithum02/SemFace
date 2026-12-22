@@ -768,13 +768,15 @@ TRACKED_VERSION = 1
 
 def normalize_tracked(tracked: dict) -> dict:
     """Any GAGAvatar_track result (image 3xHxW in 0..1, or HxWx3 uint8) ->
-    {image: HxWx3 uint8, shapecode: float32[300], transform_matrix: float32[3,4]}."""
+    {image: HxWx3 uint8, shapecode: float32[300], transform_matrix: float32[3,4]},
+    and zoom: float when the avatar is framed wide (render/wardrobe.py)."""
     image = np.asarray(tracked["image"])
     if image.ndim == 3 and image.shape[0] == 3 and image.shape[2] != 3:
         image = image.transpose(1, 2, 0)
     if image.dtype != np.uint8:
         image = np.clip(image * (255.0 if image.max() <= 1.5 else 1.0), 0, 255).round().astype(np.uint8)
-    return {"image": np.ascontiguousarray(image[..., :3]),
+    wide = {"zoom": float(tracked["zoom"])} if "zoom" in tracked else {}
+    return {**wide, "image": np.ascontiguousarray(image[..., :3]),
             "shapecode": np.asarray(tracked["shapecode"], np.float32).reshape(300),
             "transform_matrix": np.asarray(tracked["transform_matrix"], np.float32).reshape(3, 4)}
 
@@ -799,7 +801,7 @@ def pack_tracked_avatar(tracked: dict, quality: int = 95) -> bytes:
     jpeg = encode_reference_jpeg(t["image"], max_dim=max(t["image"].shape[:2]), quality=quality)
     buf = io.BytesIO()
     np.savez(buf, image_jpeg=np.frombuffer(jpeg, np.uint8), shapecode=t["shapecode"],
-             transform_matrix=t["transform_matrix"])
+             transform_matrix=t["transform_matrix"], **({"zoom": t["zoom"]} if "zoom" in t else {}))
     return TRACKED_MAGIC + bytes([TRACKED_VERSION]) + buf.getvalue()
 
 
@@ -816,7 +818,8 @@ def unpack_tracked_avatar(data: bytes) -> dict:
     try:
         with np.load(io.BytesIO(bytes(data[5:])), allow_pickle=False) as z:
             image = decode_reference_jpeg(z["image_jpeg"].tobytes())
-            return normalize_tracked({"image": image, "shapecode": z["shapecode"],
+            wide = {"zoom": z["zoom"]} if "zoom" in z.files else {}
+            return normalize_tracked({**wide, "image": image, "shapecode": z["shapecode"],
                                       "transform_matrix": z["transform_matrix"]})
     except (KeyError, OSError, ValueError, EOFError, zipfile.BadZipFile) as exc:
         raise ValueError(f"corrupt tracked-avatar item: {exc}") from exc

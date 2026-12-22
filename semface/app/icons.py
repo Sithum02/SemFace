@@ -132,6 +132,14 @@ def _sparkle(p):
     _star(p, 19, 5, 3.5)
 
 
+@_icon("shirt")
+def _shirt(p):
+    _line(p, (9, 3), (3, 6), (5, 11), (7.5, 10), (7.5, 21), (16.5, 21), (16.5, 10), (19, 11), (21, 6), (15, 3))
+    path = QPainterPath(QPointF(9, 3))
+    path.quadTo(QPointF(12, 8.5), QPointF(15, 3))
+    p.drawPath(path)
+
+
 @_icon("smile")
 def _smile(p):
     p.drawEllipse(QPointF(12, 12), 9.5, 9.5)

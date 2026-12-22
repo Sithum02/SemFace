@@ -253,6 +253,10 @@ received kbps, direct or relayed, render ms, latency, lost and skipped codes,
 A/V drift and how much of the mouth comes from translated audio, each with a
 60 s graph.
 
+## Outfits
+
+The **Outfit** button (shirt icon, beside Change avatar; also in Settings, under Your avatar) puts your avatar in another top, before or during a call. The tops are the photos in `weights/wardrobe/` (private, never in git); the file name is the menu name. Use a front-facing photo. If it shows the shoulders (a blazer: at least 3.5 face widths across), the avatar is framed wider to fit them, with a smaller head; a close crop gives a collar only. Only the laptop choosing the outfit needs the photos. Every laptop that draws the avatar needs `weights/mediapipe/selfie_multiclass_256x256.tflite` ([Google's multiclass selfie segmenter](https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite)): the others receive the dressed picture like any change of avatar, and use the model to keep its clothes still while the head turns (without it, the collar and shoulders turn with the head). Code: `semface/render/wardrobe.py`.
+
 ## How the codec works (`codec.py`)
 
 **Sender, per frame.** The tracker gives a `SemanticCode`; its `t_ms` is replaced

@@ -41,6 +41,11 @@ class ModelSelection:
             codec.avatar = avatar
             self.mode = mode
 
+    def reapply(self, codec: ReceiverCodec) -> None:
+        """The codec built a new avatar of the same face (an outfit change)."""
+        mode, self.mode = self.mode, ""
+        self.switch(codec, mode)
+
     def portrait_replaced(self) -> None:
         """Keep the shared refiner and discard personalization for the old face."""
         self._personal = self._personal_checkpoint = None

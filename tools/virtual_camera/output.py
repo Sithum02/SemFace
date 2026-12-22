@@ -294,6 +294,18 @@ def run_window(camera: VirtualCamera, app, models: ModelSelection | None = None,
         model_row.addWidget(model_label)
         model_row.addWidget(model_picker, 1)
         layout.addLayout(model_row)
+    from semface.render.wardrobe import list_outfits
+    outfit_row = QHBoxLayout()
+    outfit_label = ui._label("Outfit")
+    outfit_picker = QComboBox()
+    outfit_picker.setObjectName("outfit")
+    outfit_label.setBuddy(outfit_picker)
+    outfit_picker.addItem("My own clothes", "own")
+    for name in list_outfits():
+        outfit_picker.addItem(name, name)
+    outfit_row.addWidget(outfit_label)
+    outfit_row.addWidget(outfit_picker, 1)
+    layout.addLayout(outfit_row)
     status = ui._label("", "muted")
     status.setTextFormat(Qt.PlainText)
     status.setWordWrap(True)
@@ -340,12 +352,14 @@ def run_window(camera: VirtualCamera, app, models: ModelSelection | None = None,
     last_directory = ""
     pending: Future | None = None
     pending_portrait: str | None = None
+    pending_outfit: str | None = None
     voice_started = False
     elevenlabs_settings = None
     cloud_request: Future | None = None
 
     def set_busy(busy: bool) -> None:
         change.setEnabled(not busy)
+        outfit_picker.setEnabled(not busy)
         if model_picker is not None:
             model_picker.setEnabled(not busy)
 
@@ -381,6 +395,21 @@ def run_window(camera: VirtualCamera, app, models: ModelSelection | None = None,
         if mode != models.mode:
             prepare_change(f"Switching to {model_picker.itemText(index)}…",
                            lambda: models.switch(app.self_codec, mode))
+
+    def choose_outfit(index: int) -> None:
+        nonlocal pending_outfit
+        name = outfit_picker.itemData(index)
+        if name == app.outfit:
+            return
+
+        def change() -> None:
+            if error := app._change_outfit(name):
+                raise RuntimeError(error)
+            if models is not None:
+                models.reapply(app.self_codec)
+
+        pending_outfit = outfit_picker.itemText(index)
+        prepare_change(f"Changing to {pending_outfit}…", change)
 
     def apply_audio_delay() -> None:
         nonlocal voice_started
@@ -447,18 +476,23 @@ def run_window(camera: VirtualCamera, app, models: ModelSelection | None = None,
         threading.Thread(target=clone, name="virtual-camera-clone").start()
 
     def refresh() -> None:
-        nonlocal pending, pending_portrait, shown, shown_size, voice_started, cloud_request
+        nonlocal pending, pending_portrait, pending_outfit, shown, shown_size, voice_started, cloud_request
         if pending is not None and pending.done():
             try:
                 replacement = pending.result()
             except Exception as exc:
                 message = (f"Couldn't load {pending_portrait}." if pending_portrait
+                           else f"Couldn't change to {pending_outfit}." if pending_outfit
                            else "Couldn't change the render model.")
                 log.warning("%s %s", message, exc)
                 change_status.setText(f"{message} {exc}")
             else:
                 if pending_portrait:
                     app.self_codec = replacement
+                    # outfits now dress the new face
+                    app.reference_rgb = replacement.reference_frames
+                    app.tracked_avatar = app.my_refiner = app.my_map = None
+                    app.outfit, app._undressed = "own", None
                     app.sender.request_keyframe()
                     if models is not None:
                         models.portrait_replaced()
@@ -468,8 +502,10 @@ def run_window(camera: VirtualCamera, app, models: ModelSelection | None = None,
             if model_picker is not None:
                 with QSignalBlocker(model_picker):
                     model_picker.setCurrentIndex(model_picker.findData(models.mode))
+            with QSignalBlocker(outfit_picker):
+                outfit_picker.setCurrentIndex(outfit_picker.findData(app.outfit))
             pending = None
-            pending_portrait = None
+            pending_portrait = pending_outfit = None
             set_busy(False)
         running = camera.running
         stopping = running and camera.stopping
@@ -539,6 +575,7 @@ def run_window(camera: VirtualCamera, app, models: ModelSelection | None = None,
         update_voice_controls()
     if model_picker is not None:
         model_picker.currentIndexChanged.connect(choose_model)
+    outfit_picker.currentIndexChanged.connect(choose_outfit)
     toggle.clicked.connect(toggle_output)
     timer = QTimer(window)
     timer.timeout.connect(refresh)
