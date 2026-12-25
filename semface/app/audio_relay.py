@@ -272,6 +272,9 @@ class AudioRelay:
         self._rtc_task = None
         self._tr_id = 0
         self._tr_pending: dict = {}                     # request id -> callback (chat translation)
+        # A voice recorded in the lobby (voice_profile.VoiceProfile.message()): sent after every join, so the relay
+        # speaks with it from the first clause and needs no live enrolment (no high-bitrate start either).
+        self.voice_profile: Optional[dict] = None
 
     # ── lifecycle (event loop thread) ────────────────────────────────────────
 
@@ -521,7 +524,7 @@ class AudioRelay:
         q.put_nowait(item)
 
     def _begin_enrolment(self) -> None:
-        if self.enrol_kbps:
+        if self.enrol_kbps and self.voice_profile is None:
             self._enrol_left_s = self.enrol_max_s
             self._want_kbps = self.enrol_kbps
 
@@ -565,3 +568,6 @@ class AudioRelay:
                          float(ev.get("seconds") or 0), self.bitrate_kbps)
         elif kind == "joined":
             log.info("voice relay joined room %r", ev.get("room"))
+            if self.voice_profile is not None and self._ws is not None:
+                await self._ws.send_str(json.dumps(self.voice_profile))
+                log.info("sent our recorded voice (%s)", self.voice_profile.get("lang"))

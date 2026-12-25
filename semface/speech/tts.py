@@ -93,7 +93,8 @@ class QwenVoiceCloner:
         The resulting prompt is reused for every sentence. In the conferencing system this is the
         one-time voice reference sent at the start of a call.
         """
-        icl = self.config.mode == "icl"
+        # "auto": in-context cloning when the transcript is exact (a lobby recording of shown text), else x-vector
+        icl = self.config.mode == "icl" or (self.config.mode == "auto" and getattr(reference, "exact", False))
         self._voice = self.model.create_voice_clone_prompt(
             ref_audio=(reference.wav, reference.sample_rate),
             ref_text=reference.text if icl else None,

@@ -120,7 +120,13 @@ class ServerConfig:
     tts_devices: tuple[str, ...] = ("cuda:0",)  # one TTS model (and worker) per entry
     tts_dtype: str = "auto"  # bfloat16 on Ampere+, float32 on Turing; never float16
     tts_fp16_talker: bool = True  # where tts_dtype gives float32 (Turing): talker in float16, ~20 % faster
-    tts_mode: str = "xvector"  # "icl" clones more closely but needs an exact reference transcript
+    # "icl" clones more closely but needs an exact reference transcript; "auto" uses icl for a voice recorded in the
+    # lobby (the app's "My voice", whose text is known) and xvector for live enrolment. Since 25 Dec: tools/clone_ab.py,
+    # 16 LibriSpeech speakers x 96 FLEURS sentences per language, ~30 s references: speaker similarity to a held-out
+    # clip (ECAPA, real same-speaker 0.77) en/es/fr 0.67/0.66/0.66 with icl against 0.59/0.42/0.44 with xvector, and
+    # UTMOS 4.46/4.40/4.42 vs 4.49/4.16/4.06; the cost is WER 0.5/6.7/9.2 % vs 1.0/3.1/2.2 % (the English speakers'
+    # accent carried into Spanish and French) and speech 5 / 8 % longer in es / fr.
+    tts_mode: str = "auto"
 
     # mouth driver on the translated audio. "a2m" (ours, semface/server/mouth_net.py) since 10 Dec: on the 54 HDTF
     # test clips (32 unseen people), against the webcam-code mouth, jawOpen r 0.66 and mean r over 10 channel groups

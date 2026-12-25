@@ -43,7 +43,7 @@ pip install torch==2.8.0 torchvision==0.23.0 torchaudio==2.8.0 --index-url https
 pip install "mediapipe==0.10.35"
 
 # conference app
-pip install "aiortc==1.15.0" "aiohttp==3.14.3" "PySide6==6.12.0" "sounddevice==0.5.6" "soxr==1.2.0" "PyOgg==0.6.14a1" "Pillow>=10"
+pip install "aiortc==1.15.0" "cryptography<51" "aiohttp==3.14.3" "PySide6==6.12.0" "sounddevice==0.5.6" "soxr==1.2.0" "PyOgg==0.6.14a1" "Pillow>=10"
 
 # renderer (GAGAvatar render path + its reference tracker)
 pip install --extra-index-url https://miropsota.github.io/torch_packages_builder "pytorch3d==0.7.8+5043d15pt2.8.0cu128"

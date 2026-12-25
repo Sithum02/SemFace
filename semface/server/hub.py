@@ -10,10 +10,16 @@ One translated stream exists per (speaker, language) however many listeners hear
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Protocol
+
+import numpy as np
+
+from semface.speech.audio import VoiceReference, condition_reference
 
 from .engine import Engine
 from .protocol import msg_error, msg_joined, pack_down, parse_json, unpack_up
@@ -191,7 +197,111 @@ class Hub:
             peer.link.send_json({"type": "pong", "t": msg.get("t")})
         elif kind == "translate":
             self.translate_text(peer, msg)
+        elif kind == "voice_profile":
+            self.voice_profile(peer, msg)
+        elif kind == "voice_preview":
+            self.voice_preview(peer, msg)
         return kind
+
+    # ── voice recorded in the lobby ───────────────────────────────────────────
+
+    PROFILE_RATES = (16_000, 24_000, 48_000)
+    PROFILE_SECONDS = (3.0, 60.0)
+    PROFILE_TEXT = 2000                   # characters
+    PREVIEW_TARGETS = 3
+
+    def _profile_reference(self, msg: dict) -> VoiceReference:
+        """{audio: base64 of 16-bit mono PCM, sample_rate, text}: the speaker reading shown text, so the transcript
+        is exact. Raises ValueError on anything malformed."""
+        sr, text = int(msg.get("sample_rate") or 0), " ".join(str(msg.get("text") or "").split())[:self.PROFILE_TEXT]
+        if sr not in self.PROFILE_RATES or not text:
+            raise ValueError("needs sample_rate (16, 24 or 48 kHz) and the text that was read")
+        try:
+            raw = base64.b64decode(str(msg.get("audio") or ""), validate=True)
+        except ValueError as exc:
+            raise ValueError("audio is not base64") from exc
+        wav = np.frombuffer(raw[: len(raw) // 2 * 2], "<i2").astype(np.float32) / 32768.0
+        lo, hi = self.PROFILE_SECONDS
+        if not lo <= len(wav) / sr <= hi:
+            raise ValueError(f"the recording must last {lo:g}-{hi:g} s")
+        ref = VoiceReference(wav, sr, text, exact=True)
+        return condition_reference(ref) if self.engine.config.condition_reference else ref
+
+    def voice_profile(self, peer: Peer, msg: dict) -> None:
+        """The speaker's saved voice: their clauses are spoken with it from the first one (no live enrolment).
+        Sent again after every (re)join, as a new connection gets a new speaker pipeline."""
+        try:
+            ref = self._profile_reference(msg)
+        except ValueError as exc:
+            peer.link.send_json(msg_error("voice_profile", str(exc)))
+            return
+        sp = self.speakers.get((peer.room, peer.id))
+        if sp is not None:
+            sp.set_profile(ref)
+
+    def voice_preview(self, peer: Peer, msg: dict) -> None:
+        """Lobby: speak a sentence in each target language with the voice just recorded, so the speaker can listen
+        and record again if it does not sound like them.
+        {"type": "voice_preview", "id", audio, sample_rate, text, "source", "targets": [..], "say"?}
+        -> one {"type": "voice_preview", "id", "lang", "text", "sample_rate", "audio"} per target (or "error").
+        "say" (in the source language) is translated first; by default the first sentence of what was read."""
+        rid = msg.get("id")
+        source = str(msg.get("source") or peer.speaks)
+
+        def reply(lang: str, text: str = "", wav=None, sr: int = 0, error: str | None = None) -> None:
+            m = {"type": "voice_preview", "id": rid, "lang": lang, "text": text}
+            if wav is not None:
+                pcm = (np.clip(wav, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+                m.update(sample_rate=int(sr), audio=base64.b64encode(pcm).decode("ascii"))
+            if error:
+                m["error"] = error
+            peer.link.send_json(m)
+
+        try:
+            ref = self._profile_reference(msg)
+        except ValueError as exc:
+            reply("", error=str(exc))
+            return
+        say = " ".join(str(msg.get("say") or "").split())[:300]
+        if not say:
+            first = re.split(r"(?<=[.!?])\s+", ref.text, maxsplit=1)[0]
+            say = first[:300]
+        targets = [str(t) for t in (msg.get("targets") or [source])][:self.PREVIEW_TARGETS]
+        for target in targets:
+            if target not in self.engine.target_languages:
+                reply(target, error="unsupported_language")
+                continue
+            if target == source or source not in self.engine.source_languages:
+                self._preview_tts(peer.id, ref, target, say, reply)
+                continue
+
+            def translated(fut, target=target) -> None:
+                try:
+                    text = list(fut.result())[0]
+                except Exception as exc:          # noqa: BLE001 - reported to the client
+                    log.warning("preview translation failed: %s", exc)
+                    self.loop.call_soon_threadsafe(reply, target, "", None, 0, "failed")
+                    return
+                self.loop.call_soon_threadsafe(self._preview_tts, peer.id, ref, target, text, reply)
+            job = self.engine.mt.submit(lambda state, target=target: state.translate([say], source, target))
+            job.add_done_callback(translated)
+
+    def _preview_tts(self, peer_id: str, ref: VoiceReference, target: str, text: str, reply) -> None:
+        """Event loop: synthesize `text` with the recorded voice on a TTS worker, then reply."""
+        def job(state):
+            voice = state.backend.make_voice(ref)
+            pieces = [np.asarray(p, np.float32) for p in state.backend.stream(text, target, voice)]
+            return (np.concatenate(pieces) if pieces else np.zeros(0, np.float32)), state.backend.sample_rate
+
+        def done(fut) -> None:
+            try:
+                wav, sr = fut.result()
+            except Exception as exc:              # noqa: BLE001 - reported to the client
+                log.warning("voice preview failed: %s", exc)
+                self.loop.call_soon_threadsafe(reply, target, text, None, 0, "failed")
+                return
+            self.loop.call_soon_threadsafe(reply, target, text, wav, sr)
+        self.engine.tts_worker_for(f"preview/{peer_id}").submit(job).add_done_callback(done)
 
     MAX_TRANSLATE = 20                    # texts per request
     MAX_TRANSLATE_CHARS = 2000            # per text

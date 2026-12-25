@@ -70,7 +70,15 @@ Bundle 'R' (arithmetic-coded with frozen tables; little-endian header):
                           Then the 2R residual bytes, raw.
 Intra and delta values, pose and blend, have their own tables, one row per
 channel. Nothing depends on an earlier message: the tables are static. The
-decoded packets are byte-identical to what 'Q' gives. With the default
+decoded packets are byte-identical to what 'Q' gives.
+
+Tables of layout 3 (static_coder.py; motion_r3.npz) code the same fields after
+a transform that the tables carry: the blend values after an integer mid/side
+transform of left/right pairs, in a fixed channel order, each row picked also
+by a partner channel coded before it and by the channel's own previous change;
+the pose in coarser steps (`pose_div` times the packet's). The blend stays
+exact; the pose comes back rounded to those steps (`r_received` gives what a
+receiver gets), which is the one lossy part. With the default
 tables (fitted on public HDTF train clips), 173 bits per code at N=3 against
 329 for 'Q' on the 54 HDTF test clips (tools/fit_motion_tables.py); live on
 d11 with the first tables, 95 B per 3-code message against 139. The Bundler sends what
@@ -376,6 +384,84 @@ def decode_bundle(buf: bytes) -> list[bytes]:
 _HDR_KEEP = ~(FLAG_NO_FACE | FLAG_KEYFRAME) & 0xFF
 
 
+# layout 3 (see the module doc)
+
+def _pose_units(v: int, div: int) -> int:
+    """v / div rounded half up, so that the result times div stays inside int16."""
+    if div == 1:
+        return v
+    u = (2 * v + div) // (2 * div)
+    while u * div > 32767:
+        u -= 1
+    while u * div < -32768:
+        u += 1
+    return u
+
+
+def _ms_forward(blend: list[int], pairs) -> list[int]:
+    q = list(blend)
+    for a, b in pairs:
+        side = q[a] - q[b]
+        q[a], q[b] = q[b] + (side >> 1), side          # >> 1 is floor(side / 2), also for side < 0
+    return q
+
+
+def _ms_inverse(q: list[int], pairs) -> list[int]:
+    x = list(q)
+    for a, b in pairs:
+        right = x[a] - (x[b] >> 1)
+        x[a], x[b] = x[b] + right, right
+    return x
+
+
+def _put_blend3(enc, T, q: list[int], pq: Optional[list[int]], p2q: Optional[list[int]]) -> None:
+    put, K = sc.put_int, sc.K_BLEND
+    if pq is None:                                       # intra: by the partner's value
+        for c in T.order:
+            j = T.partner[c]
+            put(enc, T.ib[c][sc.xi_bin(q[j]) if j >= 0 else 0], q[c], K)
+        return
+    d = [a - b for a, b in zip(q, pq)]
+    for c in T.order:
+        j = T.partner[c]
+        td = 0 if p2q is None else 1 + sc.xd_bin(pq[c] - p2q[c])
+        put(enc, T.db[c][sc.blend_ctx(abs(pq[c]))][sc.xd_bin(d[j]) if j >= 0 else 0][td], d[c], K)
+
+
+def _get_blend3(dec, T, pq: Optional[list[int]], p2q: Optional[list[int]]) -> list[int]:
+    get, K = sc.get_int, sc.K_BLEND
+    if pq is None:
+        q = [0] * N_BLEND
+        for c in T.order:
+            j = T.partner[c]
+            q[c] = get(dec, T.ib[c][sc.xi_bin(q[j]) if j >= 0 else 0], K)
+        return q
+    d = [0] * N_BLEND
+    for c in T.order:
+        j = T.partner[c]
+        td = 0 if p2q is None else 1 + sc.xd_bin(pq[c] - p2q[c])
+        d[c] = get(dec, T.db[c][sc.blend_ctx(abs(pq[c]))][sc.xd_bin(d[j]) if j >= 0 else 0][td], K)
+    return [a + b for a, b in zip(pq, d)]
+
+
+def r_received(packets: Sequence[bytes], tables: Optional[sc.MotionTables] = None) -> list[bytes]:
+    """The packets a receiver gets from an 'R' bundle of `packets` coded with `tables`: the same bytes, with the
+    pose rounded to the tables' steps (layout 3; earlier layouts change nothing)."""
+    T = tables or sc.load_tables()
+    if T.pose_div == [1] * N_POSE:
+        return [bytes(p) for p in packets]
+    out = []
+    for p in packets:
+        _seq, _t, fbyte, _n, body = _split_packet(p)
+        if fbyte & FLAG_NO_FACE:
+            out.append(bytes(p))
+            continue
+        pose = np.frombuffer(body, "<i2", N_POSE, 0).astype(np.int64).tolist()
+        pose = [_pose_units(v, d) * d for v, d in zip(pose, T.pose_div)]
+        out.append(bytes(p[:HEADER_SIZE]) + np.asarray(pose, "<i2").tobytes() + bytes(p[HEADER_SIZE + 2 * N_POSE:]))
+    return out
+
+
 def _r_entries(enc, parts, T) -> None:
     """Code the entries of one bundle with tables T (encoder or counter)."""
     put, ctx = sc.put_int, sc.blend_ctx
@@ -405,11 +491,18 @@ def _r_entries(enc, parts, T) -> None:
             continue
         bits = _bits_of(fbyte)
         pose, blend = _body_ints(body, bits)
+        layout3 = T.layout == 3
+        if layout3:
+            pose = [_pose_units(v, d) for v, d in zip(pose, T.pose_div)]
+            blend = _ms_forward(blend, T.ms_pairs)
         if prev is None or prev[0] != bits:
             for c in range(N_POSE):
                 put(enc, T.ip[c], pose[c], KP)
-            for c in range(N_BLEND):
-                put(enc, T.ib[c], blend[c], KB)
+            if layout3:
+                _put_blend3(enc, T, blend, None, None)
+            else:
+                for c in range(N_BLEND):
+                    put(enc, T.ib[c], blend[c], KB)
             prev2 = None
         else:
             pp, pb = prev[1], prev[2]
@@ -420,9 +513,12 @@ def _r_entries(enc, parts, T) -> None:
             else:
                 for c in range(N_POSE):
                     put(enc, T.dp1[c], pose[c] - pp[c], KP)
-            db = T.db
-            for c in range(N_BLEND):
-                put(enc, db[c][ctx(pb[c])], blend[c] - pb[c], KB)
+            if layout3:
+                _put_blend3(enc, T, blend, pb, prev2[2] if prev2 is not None else None)
+            else:
+                db = T.db
+                for c in range(N_BLEND):
+                    put(enc, db[c][ctx(pb[c])], blend[c] - pb[c], KB)
             prev2 = prev
         for byte in _residual(body, bits):
             enc.raw(byte, 8)
@@ -474,6 +570,7 @@ def decode_bundle_r(buf: bytes, tables: Optional[sc.MotionTables] = None) -> lis
     get, ctx = sc.get_int, sc.blend_ctx
     KP, KB, KT = sc.K_POSE, sc.K_BLEND, sc.K_TIME
     dec = sc.StaticDecoder(buf[BUNDLE_HEADER_SIZE:])
+    layout3 = T.layout == 3
     packets: list[bytes] = []
     prev = prev2 = None
     pred_hdr = (0, 0)
@@ -502,7 +599,10 @@ def decode_bundle_r(buf: bytes, tables: Optional[sc.MotionTables] = None) -> lis
             bits = _bits_of(fbyte)
             if prev is None or prev[0] != bits:
                 pose = [get(dec, T.ip[c], KP) for c in range(N_POSE)]
-                blend = [get(dec, T.ib[c], KB) for c in range(N_BLEND)]
+                if layout3:
+                    blend = _get_blend3(dec, T, None, None)
+                else:
+                    blend = [get(dec, T.ib[c], KB) for c in range(N_BLEND)]
                 prev2 = None
             else:
                 pp, pb = prev[1], prev[2]
@@ -511,9 +611,16 @@ def decode_bundle_r(buf: bytes, tables: Optional[sc.MotionTables] = None) -> lis
                     pose = [2 * pp[c] - p2[c] + get(dec, T.dp2[c], KP) for c in range(N_POSE)]
                 else:
                     pose = [pp[c] + get(dec, T.dp1[c], KP) for c in range(N_POSE)]
-                db = T.db
-                blend = [pb[c] + get(dec, db[c][ctx(pb[c])], KB) for c in range(N_BLEND)]
+                if layout3:
+                    blend = _get_blend3(dec, T, pb, prev2[2] if prev2 is not None else None)
+                else:
+                    db = T.db
+                    blend = [pb[c] + get(dec, db[c][ctx(pb[c])], KB) for c in range(N_BLEND)]
                 prev2 = prev
+            coded = (bits, pose, blend)                 # what the next entry is predicted from
+            if layout3:
+                pose = [u * d for u, d in zip(pose, T.pose_div)]
+                blend = _ms_inverse(blend, T.ms_pairs)
             if any(not -32768 <= v <= 32767 for v in pose):
                 raise ValueError("pose out of range in 'R' bundle")
             top = (1 << bits) - 1
@@ -522,7 +629,7 @@ def decode_bundle_r(buf: bytes, tables: Optional[sc.MotionTables] = None) -> lis
             res = bytes(dec.raw(8) for _ in range(2 * n_res))
             packets.append(head + np.asarray(pose, "<i2").tobytes()
                            + _pack_bits(np.asarray(blend, np.uint16), bits) + res)
-            prev = (bits, pose, blend)
+            prev = coded
     except IndexError as exc:                      # cannot happen with valid tables
         raise ValueError(f"corrupt 'R' bundle ({exc})") from exc
     return packets
@@ -660,6 +767,6 @@ __all__ = [
     "BUNDLE_MAGIC", "RBUNDLE_MAGIC", "BUNDLE_MAGICS", "FORMATS", "BUNDLE_VERSION", "BUNDLE_HEADER_SIZE",
     "MODE_PLAIN", "MODE_DELTA", "MAX_BUNDLE",
     "encode_bundle", "decode_bundle", "encode_bundle_r", "decode_bundle_r", "count_bundle_r",
-    "pack_packets", "to_legacy", "recode_r", "split_message", "is_bundle", "Bundler", "bundle_sizes",
+    "pack_packets", "to_legacy", "recode_r", "r_received", "split_message", "is_bundle", "Bundler", "bundle_sizes",
     "datachannel_dtls_bytes", "datachannel_wire_bytes", "SACK_DTLS_BYTES", "SACK_WIRE_BYTES",
 ]

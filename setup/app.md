@@ -26,13 +26,16 @@ These versions already run the same conference stack (aiortc, PySide6 and Opus)
 on this laptop, in `D:\FYP\LivePortrait-encodec\.venv` (Python 3.11.3):
 
 ```powershell
-pip install "aiortc==1.15.0" "aiohttp==3.14.3" "PySide6==6.12.0" "sounddevice==0.5.6" "soxr==1.2.0" "PyOgg==0.6.14a1" "numpy>=1.26" "Pillow>=10"
+pip install "aiortc==1.15.0" "cryptography<51" "aiohttp==3.14.3" "PySide6==6.12.0" "sounddevice==0.5.6" "soxr==1.2.0" "PyOgg==0.6.14a1" "numpy>=1.26" "Pillow>=10"
 ```
 
 Notes:
 - **PyOgg** must be pinned exactly (`==0.6.14a1`, a pre-release). It bundles
   `libopus` for Windows, so the voice path needs nothing else.
-- aiortc pulls in `av`, `aioice`, `cryptography`, `pylibsrtp` and `pyOpenSSL` by itself.
+- aiortc pulls in `av`, `aioice`, `cryptography`, `pylibsrtp` and `pyOpenSSL` by itself. Keep
+  **`cryptography<51`**: with 51.x aiortc 1.15's DTLS handshake never completes, so no datachannel opens
+  (direct calls fall back to the TCP relay, and voice to the relay stays on the WebSocket). 50.0.2 with
+  pyOpenSSL 26.5.1 works (25 Dec 2026; `tests/test_app_webrtc_stack.py` checks it).
 - Install only **one** OpenCV package (`opencv-python`). Do not also install
   `opencv-python-headless`.
 - The same list is in `semface/app/requirements.txt`, with lower bounds instead

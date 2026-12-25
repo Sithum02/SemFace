@@ -39,6 +39,9 @@ class VoiceReference:
     wav: np.ndarray
     sample_rate: int
     text: str
+    # True when `text` is exactly what is said: a voice recorded in the lobby by reading shown text. Only then
+    # may in-context cloning use the transcript (TTSConfig.mode "auto"); a live ASR transcript is not exact enough.
+    exact: bool = False
 
     @property
     def duration(self) -> float:
@@ -144,12 +147,12 @@ def condition_reference(
     target_rms = 10 ** (target_dbfs / 20)
     ceiling = 10 ** (peak_dbfs / 20)
     if _rms(wav) == 0:
-        return VoiceReference(wav=wav, sample_rate=ref.sample_rate, text=ref.text)
+        return VoiceReference(wav=wav, sample_rate=ref.sample_rate, text=ref.text, exact=ref.exact)
     for _ in range(8):
         wav = _soft_limit(wav * (target_rms / _rms(wav)), ceiling)
         if abs(20 * np.log10(_rms(wav) / target_rms)) < 0.05:
             break
-    return VoiceReference(wav=wav.astype(np.float32), sample_rate=ref.sample_rate, text=ref.text)
+    return VoiceReference(wav=wav.astype(np.float32), sample_rate=ref.sample_rate, text=ref.text, exact=ref.exact)
 
 
 def _rms(wav: np.ndarray) -> float:

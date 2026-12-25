@@ -47,14 +47,24 @@ def rt(pkts):
     return B.decode_bundle_r(msg)
 
 
+def received(pkts, tables=None):
+    """What 'R' gives back: the packets, with the pose rounded to the tables' steps (layout 3, the default since
+    25 Dec; layout 2 tables give the packets back byte for byte)."""
+    return B.r_received(pkts, tables)
+
+
+T2 = sc.MotionTables.load(sc.TABLES_DIR / "motion_r2.npz")
+
+
 # ── round trips ──────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("n", [1, 2, 3, 5, 25])
 def test_round_trip_is_byte_exact_and_matches_q(n):
     pkts = packets(smooth_codes(n))
     back = rt(pkts)
-    assert back == pkts
-    assert back == B.decode_bundle(B.encode_bundle(pkts))          # what 'Q' gives
+    assert back == received(pkts)
+    assert B.decode_bundle(B.encode_bundle(pkts)) == pkts           # what 'Q' gives
+    assert B.decode_bundle_r(B.encode_bundle_r(pkts, T2), T2) == pkts   # layout 2: byte-exact
 
 
 def test_r_is_much_smaller_than_q():
@@ -71,16 +81,16 @@ def test_no_face_residual_and_bit_depth_mix():
     codes[3] = SemanticCode.empty(codes[3].t_ms)
     pkts = packets(codes[:5]) + [packet.encode(c, 5 + i, blend_bits=6) for i, c in enumerate(codes[5:7])] \
         + [packet.encode(c, 7 + i, blend_bits=12) for i, c in enumerate(codes[7:])]
-    assert rt(pkts) == pkts
+    assert rt(pkts) == received(pkts)
 
 
 def test_large_jumps_and_extremes_survive():
     lo = SemanticCode(0, np.array([-327.68, -327, -327, -2, -2, -8]), np.zeros(52))
     hi = SemanticCode(40, np.array([327.67, 327, 327, 1.99, 1.99, 7.99]), np.ones(52))
     pkts = packets([lo, hi, lo, hi, hi, lo])                    # second-order residuals ~ 3 x 65535
-    assert rt(pkts) == pkts
+    assert rt(pkts) == received(pkts)
     pkts = packets([hi, lo, hi], bits=15)
-    assert rt(pkts) == pkts
+    assert rt(pkts) == received(pkts)
 
 
 def test_odd_timestamps_and_wraps():
@@ -93,7 +103,7 @@ def test_odd_timestamps_and_wraps():
     codes[3].t_ms = (codes[2].t_ms - 300) & 0xFFFFFFFF             # time going back
     pkts = packets(codes, seq0=0xFFFD)
     back = rt(pkts)
-    assert back == pkts
+    assert back == received(pkts)
     assert [packet.decode(p)[0] for p in back] == [0xFFFD, 0xFFFE, 0xFFFF, 0, 1, 2]
 
 
@@ -106,7 +116,7 @@ def test_still_face_stream_ending_in_zero_bytes():
     pkts = packets(codes)
     for n in (2, 3, 5, 25):
         msg = B.encode_bundle_r(pkts[:n])
-        assert B.decode_bundle_r(msg) == pkts[:n]
+        assert B.decode_bundle_r(msg) == received(pkts[:n])
     assert len(B.encode_bundle_r(pkts)) < len(B.encode_bundle_r(pkts[:1])) + 25
 
 
@@ -134,7 +144,7 @@ def test_random_streams_round_trip():
                 c.blend = rng.random(52)                        # wild expression
         bits = int(rng.choice([8, 8, 8, 4, 10]))
         pkts = packets(codes, seq0=int(rng.integers(0, 65536)) if trial % 2 else 0, bits=bits)
-        assert rt(pkts) == pkts
+        assert rt(pkts) == received(pkts)
 
 
 # ── each bundle on its own ───────────────────────────────────────────────────
@@ -173,7 +183,9 @@ def test_bundler_r_groups_like_q():
             out += [B.split_message(m) for m in b.add(p)]
         return out
 
-    assert groups("R") == groups("Q")
+    def seqs(gs):
+        return [[packet.decode(p)[0] for p in g] for g in gs]
+    assert seqs(groups("R")) == seqs(groups("Q"))
 
 
 def test_bundler_r_wraps_lone_packets_when_smaller():
@@ -256,7 +268,7 @@ def test_split_message_takes_s_q_and_r():
     assert B.split_message(pkts[0]) == [pkts[0]]
     assert B.split_message(B.encode_bundle(pkts)) == pkts
     assert B.split_message(B.encode_bundle(pkts, delta=False)) == pkts
-    assert B.split_message(B.encode_bundle_r(pkts)) == pkts
+    assert B.split_message(B.encode_bundle_r(pkts)) == received(pkts)
     assert all(B.is_bundle(m) for m in (B.encode_bundle(pkts), B.encode_bundle_r(pkts)))
     with pytest.raises(ValueError):
         B.split_message(b"X123")
@@ -266,10 +278,10 @@ def test_to_legacy_recodes_r_as_q():
     pkts = packets(smooth_codes(3))
     r = B.encode_bundle_r(pkts)
     q = B.to_legacy(r)
-    assert q[:1] == b"Q" and q == B.encode_bundle(pkts)
+    assert q[:1] == b"Q" and q == B.encode_bundle(received(pkts))
     assert B.to_legacy(pkts[0]) == pkts[0] and B.to_legacy(q) == q
     lone = B.encode_bundle_r(pkts[:1])
-    assert B.to_legacy(lone) == pkts[0]                         # one packet: plain 'S'
+    assert B.to_legacy(lone) == received(pkts[:1])[0]           # one packet: plain 'S'
 
 
 def test_q_bundler_unchanged():
@@ -304,7 +316,7 @@ def test_int_binarisation_round_trip_with_escapes():
 
 def test_shipped_tables_are_small_and_consistent():
     path = sc.DEFAULT_TABLES
-    assert path.is_file() and path.stat().st_size < 8192
+    assert path.is_file() and path.stat().st_size < (8192 if sc.MotionTables.load(path).layout == 2 else 100_000)
     T = sc.load_tables()
     assert T.tag == sc.MotionTables.load(path).tag
     assert B.encode_bundle_r(packets(smooth_codes(2)))[1] == T.tag
@@ -317,14 +329,15 @@ def test_every_shipped_table_set_decodes_by_tag():
     assert len(known) >= 2                                      # the legacy set and the default
     assert sc.load_tables().tag in known and sc.load_tables(str(sc.LEGACY_TABLES)).tag in known
     for path in sorted(sc.TABLES_DIR.glob("motion_r*.npz")):
-        assert path.stat().st_size < 8192
+        assert path.stat().st_size < (8192 if sc.MotionTables.load(path).layout == 2 else 100_000)
     pkts = packets(smooth_codes(6, seed=3))
     for tag, T in known.items():
         msg = B.encode_bundle_r(pkts[:3], T)
-        assert msg[1] == tag and B.decode_bundle_r(msg) == pkts[:3] and B.split_message(msg) == pkts[:3]
+        got = received(pkts[:3], T)
+        assert msg[1] == tag and B.decode_bundle_r(msg) == got and B.split_message(msg) == got
         for U in known.values():                                # re-coding for a peer with other tables
             out = B.recode_r(msg, U)
-            assert B.split_message(out) == pkts[:3]
+            assert B.split_message(out) == (received(got, U) if out[:1] == b"R" and out[1] != tag else got)
             assert out[:1] != b"R" or out[1] == U.tag
     assert B.recode_r(b"Q-not-an-R-message", sc.load_tables()) == b"Q-not-an-R-message"
 
@@ -363,7 +376,7 @@ def test_call_client_codes_each_peer_with_tables_it_holds():
     assert got["old"][0][1] == old or got["old"][0][:1] != b"R"
     assert got["q"][0][:1] != b"R"
     for p in got:
-        assert B.split_message(got[p][0]) == pkts
+        assert B.split_message(got[p][0]) == received(pkts)
 
 
 def test_fitting_from_counts_round_trips(tmp_path):

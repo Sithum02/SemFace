@@ -19,6 +19,11 @@ on the 342 public HDTF train clips (server ~/semface_data/hdtf/rtables_run.sh, 1
 The counts come from the encoder's own code path (bundle.count_bundle_r) over
 bundles of 3 at every phase, so each training frame is seen once as an intra
 code, once as a first delta and once as a second-order delta.
+
+Layout 3 (--layout 3, idea A; static_coder.py): the mid/side pairs, the channel order and each channel's
+partner are chosen on the training codes first (tools/decorrelation_coding.py: a pair or a partner is kept
+only if it lowers the training bits), then counted as above. --pose-div sets the coarser pose steps.
+--workers counts and measures clips in parallel processes.
 """
 from __future__ import annotations
 
@@ -81,26 +86,86 @@ def cut(pkts: list[bytes], n: int) -> list[list[bytes]]:
     return groups
 
 
-def fit(train_streams: list[list[bytes]], **kw) -> sc.MotionTables:
-    counts = sc.CountTables()
-    for pkts in train_streams:
-        for phase in range(3):
-            for g in cut(pkts[phase:], 3):
-                B.count_bundle_r(g, counts)
+def _count_stream(job) -> dict:
+    pkts, meta = job
+    counts = sc.CountTables(meta)
+    for phase in range(3):
+        for g in cut(pkts[phase:], 3):
+            B.count_bundle_r(g, counts)
+    return counts.arrays()
+
+
+def fit(train_streams: list[list[bytes]], meta: dict | None = None, workers: int = 1, **kw) -> sc.MotionTables:
+    counts = sc.CountTables(meta)
+    jobs = [(pk, meta) for pk in train_streams]
+    if workers > 1:
+        from multiprocessing import Pool
+        with Pool(workers) as pool:
+            for arrays in pool.imap_unordered(_count_stream, jobs, chunksize=4):
+                counts.add_arrays(arrays)
+    else:
+        for job in jobs:
+            counts.add_arrays(_count_stream(job))
     return sc.fit_tables(counts, **kw)
 
 
+def blend_runs(streams: list[list[bytes]]) -> list[np.ndarray]:
+    """Runs of consecutive 8-bit face packets -> (n, 52) int arrays of their blend values."""
+    runs = []
+    for pkts in streams:
+        cur = []
+        for p in pkts:
+            _seq, _t, fbyte, _n, body = B._split_packet(p)
+            if fbyte & 1 or B._bits_of(fbyte) != 8:
+                if len(cur) >= 3:
+                    runs.append(np.array(cur, np.int64))
+                cur = []
+                continue
+            cur.append(B._body_ints(body, 8)[1])
+        if len(cur) >= 3:
+            runs.append(np.array(cur, np.int64))
+    return runs
+
+
+def choose_layout3(train_streams: list[list[bytes]], pose_div: list[int]) -> dict:
+    """Mid/side pairs, channel order and partners, chosen on the training codes (idea A)."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    from decorrelation_coding import choose_pairs, choose_partners, mid_side, split
+    runs = blend_runs(train_streams)
+    pairs = choose_pairs(runs)
+    fitp = choose_partners(*split([mid_side(q, pairs) for q in runs]))
+    partner = [-1 if fitp["partners"][c] is None else int(fitp["partners"][c]) for c in range(52)]
+    return {"layout": 3, "pose_div": list(pose_div), "ms_pairs": [[int(a), int(b)] for a, b in pairs],
+            "order": [int(c) for c in fitp["order"]], "partner": partner}
+
+
 def measure(pkts: list[bytes], n: int, fmt: str, tables=None) -> dict:
-    """Bits per code (whole messages: bundle header + body) for one stream."""
+    """Bits per code (whole messages: bundle header + body) for one stream, and the pose error the tables add
+    (layout 3: in packet steps, 0.01 deg for the angles)."""
     total = msgs = 0
+    err = []
     for g in cut(pkts, n):
         m = B.pack_packets(g, fmt, tables=tables)
-        got = B.decode_bundle_r(m, tables) if m[:1] == b"R" else B.split_message(m)
-        if got != g:
+        is_r = m[:1] == b"R"
+        got = B.decode_bundle_r(m, tables) if is_r else B.split_message(m)
+        want = B.r_received(g, tables) if is_r else g
+        if got != want:
             raise AssertionError(f"{fmt} N={n}: round trip failed")
+        for a, b in zip(g, got):
+            if len(a) > packet.HEADER_SIZE:
+                err.append(np.abs(np.frombuffer(a, "<i2", 6, packet.HEADER_SIZE).astype(int)
+                                  - np.frombuffer(b, "<i2", 6, packet.HEADER_SIZE).astype(int)))
         total += len(m)
         msgs += 1
-    return {"bits_per_code": 8 * total / len(pkts), "bytes_per_msg": total / msgs, "msgs": msgs}
+    e = np.array(err) if err else np.zeros((1, 6))
+    return {"bits_per_code": 8 * total / len(pkts), "bytes_per_msg": total / msgs, "msgs": msgs,
+            "pose_err_mean": e.mean(0).round(3).tolist(), "pose_err_max": e.max(0).tolist()}
+
+
+def _measure_clip(job) -> tuple[str, int, dict]:
+    name, pk, ns, tables_path = job
+    tables = sc.MotionTables.load(tables_path) if tables_path else sc.load_tables()
+    return name, len(pk), {n: {"Q": measure(pk, n, "Q"), "R": measure(pk, n, "R", tables)} for n in ns}
 
 
 def main() -> int:
@@ -115,7 +180,13 @@ def main() -> int:
     ap.add_argument("--eval-only", action="store_true", help="use the shipped tables, fit nothing")
     ap.add_argument("--tables", default=None, help="--eval-only: evaluate these tables instead of the shipped ones")
     ap.add_argument("--json", default=None, help="also write the report here")
+    ap.add_argument("--layout", type=int, default=2, choices=sc.LAYOUTS)
+    ap.add_argument("--pose-div", default="1,1,1,1,1,1", help="layout 3: pose steps in packet steps, 6 values")
+    ap.add_argument("--meta-from", default=None, help="layout 3: take pairs/order/partners from these tables")
+    ap.add_argument("--workers", type=int, default=1)
+    ap.add_argument("--ns", default="1,2,3,5", help="bundle sizes to report")
     args = ap.parse_args()
+    ns = [int(v) for v in args.ns.split(",")]
 
     if not args.train:
         print("no training clips (outputs/codes/*.npz)")
@@ -133,36 +204,66 @@ def main() -> int:
     if args.eval_only:
         tables = sc.load_tables(args.tables)
     else:
-        info = (f"fitted by tools/fit_motion_tables.py on {n_train} calibrated webcam codes "
+        info = (f"fitted by tools/fit_motion_tables.py on {n_train} calibrated codes "
                 f"(first {round(100 * args.split)} % of {len(train)} clips); beta {args.beta}, "
                 f"beta_ctx {args.beta_ctx}")
-        tables = fit(train, beta=args.beta, beta_ctx=args.beta_ctx, info=info)
+        meta = None
+        if args.layout == 3:
+            pose_div = [int(v) for v in args.pose_div.split(",")]
+            if args.meta_from:
+                meta = dict(sc.layout_meta(sc.MotionTables.load(args.meta_from)), pose_div=pose_div)
+            else:
+                meta = choose_layout3(train, pose_div)
+            print(f"layout 3: {len(meta['ms_pairs'])} mid/side pairs, "
+                  f"{sum(j >= 0 for j in meta['partner'])} channels with a partner, pose steps x{pose_div}", flush=True)
+            info += f"; layout 3, pose steps x{pose_div}"
+        tables = fit(train, meta, args.workers, beta=args.beta, beta_ctx=args.beta_ctx, info=info)
         if not args.no_write:
             path = tables.save(args.out)
             print(f"wrote {path} ({path.stat().st_size} B, tag {tables.tag})")
     print(f"tables: tag {tables.tag}; {tables.info}")
 
-    report = {"tag": tables.tag, "train_codes": n_train, "clips": {}}
+    report = {"tag": tables.tag, "layout": tables.layout, "pose_div": tables.pose_div, "train_codes": n_train,
+              "clips": {}}
     print(f"\nbits per code, whole messages (bundle header included); 'Q' at N=1 is the 74 B 'S' packet")
-    print(f"{'held-out clip':32s} {'codes':>5s} | " + " | ".join(f"N={n}: Q / R" for n in (1, 2, 3, 5)))
-    sums = {}
-    for name, pk in held.items():
-        row, rep = [], {}
-        for n in (1, 2, 3, 5):
-            q = measure(pk, n, "Q")
-            r = measure(pk, n, "R", tables)
-            rep[n] = {"Q": q, "R": r}
+    print(f"{'held-out clip':32s} {'codes':>5s} | " + " | ".join(f"N={n}: Q / R" for n in ns))
+    import tempfile
+    tpath = str(tables.save(Path(tempfile.mkdtemp()) / "motion_eval.npz"))
+    jobs = [(name, pk, ns, tpath) for name, pk in held.items()]
+    if args.workers > 1:
+        from multiprocessing import Pool
+        with Pool(args.workers) as pool:
+            results = pool.map(_measure_clip, jobs, chunksize=1)
+    else:
+        results = [_measure_clip(j) for j in jobs]
+    sums, errs = {}, []
+    for name, n_codes, rep in results:
+        row = []
+        for n in ns:
+            q, r = rep[n]["Q"], rep[n]["R"]
             row.append(f"{q['bits_per_code']:5.0f} / {r['bits_per_code']:4.0f}")
             for f, m in (("Q", q), ("R", r)):
                 s = sums.setdefault((n, f), [0.0, 0])
-                s[0] += m["bits_per_code"] * len(pk)
-                s[1] += len(pk)
-        report["clips"][name] = {"codes": len(pk), **{str(k): v for k, v in rep.items()}}
-        print(f"{name:32s} {len(pk):5d} | " + " | ".join(row))
+                s[0] += m["bits_per_code"] * n_codes
+                s[1] += n_codes
+        errs.append((n_codes, rep[ns[0]]["R"]["pose_err_mean"], rep[ns[0]]["R"]["pose_err_max"]))
+        report["clips"][name] = {"codes": n_codes, **{str(k): v for k, v in rep.items()}}
+        print(f"{name:32s} {n_codes:5d} | " + " | ".join(row))
     allrow = [f"{sums[(n, 'Q')][0] / sums[(n, 'Q')][1]:5.0f} / {sums[(n, 'R')][0] / sums[(n, 'R')][1]:4.0f}"
-              for n in (1, 2, 3, 5)]
-    print(f"{'all held-out (code-weighted)':32s} {sums[(1, 'Q')][1]:5d} | " + " | ".join(allrow))
-    report["all"] = {str(n): {f: sums[(n, f)][0] / sums[(n, f)][1] for f in ("Q", "R")} for n in (1, 2, 3, 5)}
+              for n in ns]
+    print(f"{'all held-out (code-weighted)':32s} {sums[(ns[0], 'Q')][1]:5d} | " + " | ".join(allrow))
+    report["all"] = {str(n): {f: sums[(n, f)][0] / sums[(n, f)][1] for f in ("Q", "R")} for n in ns}
+    others = [(k, v) for k, v in report["clips"].items() if k.endswith("(other person)")]
+    if others:
+        tot = sum(v["codes"] for _, v in others)
+        report["other_people"] = {str(n): {f: sum(v[str(n)][f]["bits_per_code"] * v["codes"] for _, v in others) / tot
+                                           for f in ("Q", "R")} for n in ns}
+        print("other people only (code-weighted): " + " | ".join(
+            f"N={n}: {report['other_people'][str(n)]['Q']:.1f} / {report['other_people'][str(n)]['R']:.1f}" for n in ns))
+    w = np.array([e[0] for e in errs], float)
+    report["pose_err_mean"] = (np.array([e[1] for e in errs]) * w[:, None]).sum(0).__truediv__(w.sum()).round(3).tolist()
+    report["pose_err_max"] = np.array([e[2] for e in errs]).max(0).tolist()
+    print(f"pose error the tables add (packet steps): mean {report['pose_err_mean']}, max {report['pose_err_max']}")
     if args.json:
         Path(args.json).parent.mkdir(parents=True, exist_ok=True)
         Path(args.json).write_text(json.dumps(report, indent=2))

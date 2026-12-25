@@ -766,6 +766,19 @@ class LobbyDialog(QDialog):
             column.addWidget(box)
             lang_row.addLayout(column, 1)
         lay.addLayout(lang_row)
+        voice_row = QHBoxLayout()
+        voice_row.setSpacing(10)
+        self.voice_btn = _button("My voice…")
+        self.voice_btn.setToolTip("Read a short text aloud once: translations then speak in your voice from the first "
+                                  "word. You hear it in each language first, and can record again.")
+        self.voice_btn.clicked.connect(self._record_voice)
+        self.voice_note = _label("", "muted")
+        self.voice_note.setWordWrap(True)
+        voice_row.addWidget(self.voice_btn)
+        voice_row.addWidget(self.voice_note, 1)
+        lay.addLayout(voice_row)
+        self.name_edit.textChanged.connect(self._refresh_voice_note)
+        self._refresh_voice_note()
         lay.addSpacing(8)
 
         seg = QFrame()
@@ -980,6 +993,28 @@ class LobbyDialog(QDialog):
         else:
             self.av_row.insertWidget(index, b)
         return b
+
+    # ── voice ────────────────────────────────────────────────────────────────
+
+    def _refresh_voice_note(self, *_):
+        import json as _json
+        from .voice_profile import VOICES, slug
+        meta = VOICES / slug(self.name_edit.text() or "me") / "voice.json"
+        try:
+            m = _json.loads(meta.read_text(encoding="utf-8"))
+            self.voice_note.setText(f"Recorded ({m.get('seconds', 0):.0f} s): translations speak in your voice "
+                                    "from the first word")
+            self.voice_btn.setText("My voice ✓")
+        except (OSError, ValueError):
+            self.voice_note.setText("Not recorded: translations learn your voice from your first seconds")
+            self.voice_btn.setText("My voice…")
+
+    def _record_voice(self):
+        from .voice_wizard import VoiceWizard
+        self._stop_camera()
+        VoiceWizard(self, name=self.name_edit.text() or "me", speaks=self.speaks_box.currentData() or "en",
+                    relay_url=self.translate_edit.text().strip()).run()
+        self._refresh_voice_note()
 
     def _create_avatar(self):
         """The wizard; the new avatar joins the row, chosen."""

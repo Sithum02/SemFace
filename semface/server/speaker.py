@@ -89,6 +89,7 @@ class SpeakerPipeline:
         # voice enrolment
         self.voice = None  # semface.speech.audio.VoiceReference
         self.voice_version = 0
+        self.profile = False  # the voice came from a lobby recording (set_profile): live enrolment never replaces it
         self.waiting: list = []  # (stream, clause) translated before the voice existed
         self._enrol_chunks: list[np.ndarray] = []
         self._enrol_samples = 0
@@ -397,7 +398,8 @@ class SpeakerPipeline:
 
         def job(backend):
             wav16 = Resampler(SAMPLE_RATE, ASR_RATE)(wav24)
-            if self.cfg.tts_mode == "xvector" and not self.cfg.fake_models:  # needs no transcript
+            # live enrolment has no exact transcript, so "auto" clones it as xvector too: no transcript needed
+            if self.cfg.tts_mode in ("xvector", "auto") and not self.cfg.fake_models:
                 ref = without_pauses(VoiceReference(wav24, SAMPLE_RATE, ""), wav16, 1.0, self.cfg.reference_max_s)
             else:
                 segments = backend.transcribe(wav16, language)
@@ -409,7 +411,7 @@ class SpeakerPipeline:
 
     def _enrolled(self, future, final: bool) -> None:
         self._enrolling = False
-        if self.closed:
+        if self.closed or self.profile:
             return
         if future.exception() is not None:
             log.info("%s: no voice reference yet (%s)", self.peer_id, future.exception())
@@ -428,6 +430,22 @@ class SpeakerPipeline:
             self._enrol_chunks = []
         log.info("%s: voice %s (%.1f s of reference, version %d)", self.peer_id,
                  "enrolled" if final else "provisional", self.voice.duration, self.voice_version)
+        self._voice_ready(final)
+
+    def set_profile(self, ref: VoiceReference) -> None:
+        """A voice the speaker recorded in the lobby by reading shown text (exact transcript): used from the first
+        clause, and live enrolment stops."""
+        if self.closed:
+            return
+        self.voice, self.profile = ref, True
+        self.voice_version += 1
+        self._enrol_final = True
+        self._enrol_chunks, self._enrolling = [], False
+        log.info("%s: voice from the lobby recording (%.1f s, version %d)", self.peer_id, ref.duration,
+                 self.voice_version)
+        self._voice_ready(True)
+
+    def _voice_ready(self, final: bool) -> None:
         peer = self.hub.rooms.get(self.room, {}).get(self.peer_id)
         if peer is not None:
             peer.link.send_json(msg_voice(self.peer_id, final, self.voice.duration))

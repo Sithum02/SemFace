@@ -62,7 +62,7 @@ nvidia-smi
 uv pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128
 uv pip install "faster-whisper==1.2.1" "ctranslate2==4.8.2" "transformers==4.57.3" "qwen-tts==0.1.1" \
     "accelerate==1.12.0" sentencepiece sacremoses soundfile "librosa==0.11.0" soxr scipy numpy hf_xet \
-    "aiohttp==3.14.3" "aiortc==1.15.0" av pytest
+    "aiohttp==3.14.3" "aiortc==1.15.0" "cryptography<51" av pytest
 ```
 
 These are the versions the speech code was tested with on the laptop. The 32 server tests and 111 speech tests pass with them.

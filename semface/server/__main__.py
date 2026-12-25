@@ -57,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="auto = bfloat16 on Ampere+, float32 on Turing (Quadro RTX); float16 breaks Qwen3-TTS")
     g.add_argument("--no-tts-fp16-talker", action="store_true",
                    help="on Turing keep the whole TTS in float32 (default: talker in float16, ~20%% faster)")
-    g.add_argument("--tts-mode", default=d.tts_mode, choices=["xvector", "icl"])
+    g.add_argument("--tts-mode", default=d.tts_mode, choices=["xvector", "icl", "auto"])
     g.add_argument("--enrol-seconds", type=float, default=d.enrol_seconds)
     g.add_argument("--condition-reference", action=argparse.BooleanOptionalAction, default=d.condition_reference,
                    help="trim the voice reference and bring it to a normal loudness")

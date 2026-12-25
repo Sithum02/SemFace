@@ -530,6 +530,11 @@ class ConferenceApp:
                 on_mouth=self._on_mouth, on_tx=self._tx_audio.add,
                 on_rx=self._on_voice_rx, on_caption=self._on_caption,
                 on_notice=self._notices.put)
+            from .voice_profile import load_for
+            voice = load_for(getattr(args, "voice", "auto"), args.name)
+            if voice is not None:
+                self.relay.voice_profile = voice.message()
+                print(f"  voice: your recording '{voice.name}' ({voice.seconds:.0f} s, read in {lang_name(voice.lang)})")
         if not args.no_audio:
             self.speaker = (WavSpeaker(args.speaker_wav, SAMPLE_RATE) if args.speaker_wav
                             else SpeakerMixer(SAMPLE_RATE, device=args.output_device))
@@ -2768,6 +2773,10 @@ def parse_args(argv=None):
                    help="Language to hear everyone in, for the whole call, or `original` "
                         "for untranslated voices (default: original, or your last "
                         "lobby choice)")
+    g.add_argument("--voice", default="auto", metavar="NAME",
+                   help="Your voice recorded in the lobby (weights/voices/NAME, voice_profile.py), sent once to the "
+                        "relay so translations speak with it from the first word: auto (the one saved under --name, "
+                        "if any), none (the relay learns your voice from your first seconds), or a saved name")
 
     g = p.add_argument_group("headless (no window: tests, measurements, a remote receiver)")
     g.add_argument("--headless", action="store_true",

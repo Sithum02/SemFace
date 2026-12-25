@@ -47,6 +47,8 @@ class TTSConfig:
     float16_talker: bool = True
     # "icl": condition on the reference audio + its transcript (closest voice match).
     # "xvector": condition on the speaker embedding only (no reference accent carried over).
+    # "auto": "icl" for a reference whose transcript is exact (VoiceReference.exact: a lobby recording of shown
+    # text), else "xvector" (a live ASR transcript is not exact enough for icl).
     mode: str = "icl"
     seed: int | None = 0  # sampling is random; a fixed seed makes runs repeatable
     batch_size: int = 1  # sentences synthesized per forward pass; 1 is safest on 4 GB
