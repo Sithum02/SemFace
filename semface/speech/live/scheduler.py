@@ -216,17 +216,16 @@ def fit_speedup(natural_seconds: float, available_seconds: float, max_speedup: f
     return float(min(max_speedup, max(1.0, natural_seconds / available_seconds)))
 
 
-def time_stretch(wav: np.ndarray, speedup: float) -> np.ndarray:
-    """Play `wav` `speedup` times faster without changing its pitch.
-
-    librosa's phase vocoder: always installed, but it smears speech a little ("phasiness"). WSOLA
-    (audiotsm) or Rubber Band (pyrubberband) sound better on speech; this is the one place to swap.
+def time_stretch(wav: np.ndarray, speedup: float, sample_rate: int = 24_000) -> np.ndarray:
+    """Play `wav` `speedup` times faster without changing its pitch: WSOLA, as the relay
+    (semface.server.audio.WsolaStretcher). Until 26 Dec this was librosa's phase vocoder, which smeared speech
+    (UTMOS 4.4 -> 1.3 at 1.3x; tools/stretch_check.py).
     """
-    if abs(speedup - 1.0) < 1e-3 or len(wav) < 2048:  # shorter than one STFT frame: leave it
+    if abs(speedup - 1.0) < 1e-3 or len(wav) < 2048:  # too short to stretch: leave it
         return wav.astype(np.float32, copy=False)
-    import librosa
+    from semface.server.audio import wsola_stretch
 
-    return librosa.effects.time_stretch(wav.astype(np.float32, copy=False), rate=speedup).astype(np.float32)
+    return wsola_stretch(wav.astype(np.float32, copy=False), speedup, sample_rate)
 
 
 def render(scheduled: list[ScheduledUnit], total_seconds: float | None, sample_rate: int) -> np.ndarray:
@@ -241,7 +240,7 @@ def render(scheduled: list[ScheduledUnit], total_seconds: float | None, sample_r
     out = np.zeros(length, dtype=np.float32)
     for s in scheduled:
         wav = resample(s.unit.audio.astype(np.float32, copy=False), s.unit.sample_rate, sample_rate)
-        wav = time_stretch(wav, s.speedup)
+        wav = time_stretch(wav, s.speedup, sample_rate)
         for play_at, offset, seconds in _pieces(s):
             begin = int(round(play_at * sample_rate))
             first = int(round(offset * sample_rate))

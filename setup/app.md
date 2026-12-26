@@ -69,16 +69,23 @@ also runs on its own, for example `python tests/test_app_codec.py`.
 
 ## 5. Reaching the GPU server (relay)
 
-The relay (translation) server runs on the university GPU machine. Open an SSH
-tunnel in a separate PowerShell window and leave it open during the call:
+The relay (translation) server runs on the university GPU machine, which has a public address: connect to it
+directly, with the token the relay was started with (25 Dec 2026: TCP and UDP both reach it from home networks):
+
+```powershell
+python -m semface.app.client ... --relay ws://192.248.10.120:8770/v1/conf --translate-token <token> --speaks en --hear es
+```
+
+The voice then moves from the WebSocket to a WebRTC (UDP) datachannel by itself ("Voice: WebRTC" in the call
+window): a late packet is dropped instead of holding up the ones behind it. This needs `cryptography<51` (section
+2); with 51.x no WebRTC channel ever opens and the voice silently stays on TCP.
+
+Only if the port is blocked, use an SSH tunnel (TCP only, so add `--voice-transport ws`) in a separate window:
 
 ```powershell
 ssh -N -L 8770:127.0.0.1:8770 <user>@<gpu-server>
 ```
 
-The app's default relay is `ws://127.0.0.1:8770/v1/conf`, which is the tunnel.
-An SSH tunnel carries TCP only, so pass `--voice-transport ws`. Otherwise the
-app first tries a WebRTC (UDP) voice channel and keeps using the WebSocket when
-that fails.
+and `--relay ws://127.0.0.1:8770/v1/conf`.
 
 How to run a call: `semface/app/README.md`.

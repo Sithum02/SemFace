@@ -10,6 +10,14 @@ speech of unseen people (LibriSpeech test-clean, English) speaking English, Span
     icl10   ICL from the same clip + its exact transcript
     xvec30  x-vector from ~30 s (three clips)
     icl30   ICL from ~30 s + exact transcript
+    icl30_ref115 / icl30_ref130   icl30 with the reference itself played 1.15 / 1.3x faster (pitch kept): ICL
+            copies the reference's pace, so this may give natively faster speech (the translated voice is ~1.45x
+            the source clause, which makes the relay speed nearly every clause up and long speech drift)
+
+The delay question (25 Dec): how fast may the translated voice be played? `stretch` writes copies of
+xvec30 / icl30 sped up 1.2-1.5x with the relay's own streaming time-stretcher (server/audio.py), as
+conditions `<cond>_x<rate>`, scored like the others. (The 25 Dec run used the phase vocoder, the relay's
+stretcher then: UTMOS ~1.3 at every rate; the relay uses WSOLA since 26 Dec, see tools/stretch_check.py.)
 
 Scores: speaker similarity (ECAPA, the metric we report; WavLM-SV too) against a *held-out* clip of the
 same person (not the enrolment clip, so copying its recording conditions earns nothing), round-trip
@@ -20,6 +28,7 @@ expected speech). Real same-speaker and different-speaker similarities give the 
     python tools/clone_ab.py generate   # .venv (qwen_tts): wavs + timing
     python tools/clone_ab.py asr        # .venv (faster-whisper)
     python tools/clone_ab.py score      # .venv-audio (speechbrain, jiwer): summary.json
+    python tools/clone_ab.py stretch --rates 1.2 1.3 1.4 1.5 --from-conds xvec30 icl30   # then asr, score
 """
 from __future__ import annotations
 
@@ -37,7 +46,10 @@ if str(ROOT) not in sys.path:
 
 LIBRI_URL = "https://www.openslr.org/resources/12/test-clean.tar.gz"
 LANG_NAMES = {"en": "English", "es": "Spanish", "fr": "French"}
-CONDS = {"xvec10": ("enr10", False), "icl10": ("enr10", True), "xvec30": ("enr30", False), "icl30": ("enr30", True)}
+# name -> (enrolment, ICL, reference played this much faster)
+CONDS = {"xvec10": ("enr10", False, 1.0), "icl10": ("enr10", True, 1.0), "xvec30": ("enr30", False, 1.0),
+         "icl30": ("enr30", True, 1.0), "icl30_ref115": ("enr30", True, 1.15), "icl30_ref130": ("enr30", True, 1.3)}
+DEFAULT_CONDS = ["xvec10", "icl10", "xvec30", "icl30"]
 TTS_REPO = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
 GAP_S = 0.25
 
@@ -139,7 +151,7 @@ def generate(args) -> None:
         use_float16_talker(model)
     fast = FastQwenTTS(model)
     for cond in args.conds:
-        key, icl = CONDS[cond]
+        key, icl, ref_speed = CONDS[cond]
         d = out / cond
         if (d / "rows.json").is_file():
             print(f"{cond}: done before, skipped", flush=True)
@@ -147,6 +159,9 @@ def generate(args) -> None:
         rows, warm = [], True
         for spk in plan["speakers"]:
             ref_wav, sr = sf.read(spk[key]["wav"], dtype="float32")
+            if ref_speed != 1.0:
+                from semface.server.audio import _stretch
+                ref_wav = _stretch(ref_wav, ref_speed)
             t0 = time.time()
             prompt = model.create_voice_clone_prompt(ref_audio=(ref_wav, sr), ref_text=spk[key]["text"] if icl else None,
                                                      x_vector_only_mode=not icl)
@@ -174,6 +189,32 @@ def generate(args) -> None:
                     warm = False
             print(f"{cond} {spk['speaker']}: {len(rows)} done", flush=True)
         (d / "rows.json").write_text(json.dumps(rows, indent=1, ensure_ascii=False), encoding="utf-8")
+
+
+def stretch(args) -> None:
+    """Copies of finished conditions, played `rate` times faster through the relay's streaming stretcher."""
+    import numpy as np
+    import soundfile as sf
+    from semface.server.audio import StreamStretcher
+    out = Path(args.out)
+    for cond in args.from_conds:
+        rows = json.loads((out / cond / "rows.json").read_text(encoding="utf-8"))
+        for rate in args.rates:
+            d = out / f"{cond}_x{rate:g}"
+            if (d / "rows.json").is_file():
+                continue
+            new = []
+            for r in rows:
+                wav, sr = sf.read(out / cond / r["wav"], dtype="float32")
+                st = StreamStretcher(rate)
+                piece = int(0.64 * sr)                      # about one TTS stream chunk, as the relay gets them
+                parts = [st.push(wav[i:i + piece]) for i in range(0, len(wav), piece)] + [st.flush()]
+                y = np.concatenate([p for p in parts if p is not None and len(p)]) if len(wav) else wav
+                (d / r["lang"]).mkdir(parents=True, exist_ok=True)
+                sf.write(d / r["wav"], y, sr)
+                new.append({**r, "seconds": round(len(y) / sr, 2), "stretched_from": cond, "rate": rate})
+            (d / "rows.json").write_text(json.dumps(new, indent=1, ensure_ascii=False), encoding="utf-8")
+            print(f"{d.name}: {len(new)} stretched", flush=True)
 
 
 def asr(args) -> None:
@@ -265,14 +306,16 @@ def score(args) -> None:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("step", choices=("prep", "generate", "asr", "score"))
+    ap.add_argument("step", choices=("prep", "generate", "asr", "score", "stretch"))
     ap.add_argument("--data", default="/mnt/pasindu_drive/semface_audio/clone_ab")
     ap.add_argument("--out", default=str(ROOT / "outputs" / "audio" / "clone_ab"))
     ap.add_argument("--speakers", type=int, default=16, help="prep: unseen people, half men, half women")
     ap.add_argument("--sentences", type=int, default=6, help="prep: target sentences per language")
-    ap.add_argument("--conds", nargs="+", default=list(CONDS), choices=list(CONDS))
+    ap.add_argument("--conds", nargs="+", default=DEFAULT_CONDS, choices=list(CONDS))
+    ap.add_argument("--rates", nargs="+", type=float, default=[1.2, 1.3, 1.4, 1.5], help="stretch: speed-ups")
+    ap.add_argument("--from-conds", nargs="+", default=["xvec30", "icl30"], help="stretch: conditions to speed up")
     args = ap.parse_args(argv)
-    {"prep": prep, "generate": generate, "asr": asr, "score": score}[args.step](args)
+    {"prep": prep, "generate": generate, "asr": asr, "score": score, "stretch": stretch}[args.step](args)
     return 0
 
 

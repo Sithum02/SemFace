@@ -110,3 +110,24 @@ if __name__ == "__main__":
                 print("FAIL", name)
                 traceback.print_exc()
     sys.exit(1 if failed else 0)
+
+
+def test_wsola_is_the_relay_stretcher_and_piece_sizes_do_not_matter():
+    from semface.server.audio import PhaseVocoderStretcher, WsolaStretcher
+    assert StreamStretcher is WsolaStretcher
+    rng = np.random.default_rng(0)
+    x = (_tone(1.5) + 0.05 * rng.standard_normal(int(1.5 * SR))).astype(np.float32)
+    for rate in (1.2, 1.3):
+        whole = WsolaStretcher(rate)
+        ref = np.concatenate([whole.push(x), whole.flush()])
+        st, out, i = WsolaStretcher(rate), [], 0
+        for s in (480, 7680, 3, 15360, 9000):
+            out.append(st.push(x[i:i + s]))
+            i += s
+        out.append(st.push(x[i:]))
+        out.append(st.flush())
+        assert np.array_equal(np.concatenate(out), ref)
+        assert ref.size == round(x.size / rate)
+    pv = PhaseVocoderStretcher(1.3)                    # the old one still works, for comparisons
+    y = np.concatenate([pv.push(x), pv.flush()])
+    assert abs(y.size - x.size / 1.3) < 0.01 * x.size

@@ -30,7 +30,11 @@ class ServerConfig:
     # 6 s since 11 Dec: replayed on the clauses of four relay runs (en->es, en->fr, es->en, fr->en), D = 6 is heard no
     # later than D = 4 (p50 6.5 / 6.6 / 6.9 / 7.3 s against 6.4 / 6.3 / 6.9 / 7.3), because most clauses are not ready
     # before 6 s anyway; but more of them start on time, so the voice is sped up less (mean 1.14-1.24x, was 1.26-1.29x).
-    delay_s: float = 6.0
+    # 4 s again since 25 Dec (user's choice, replayed on recorded clauses): in back-and-forth talk (FLEURS turns, en->es)
+    # p50 5.31 s against 6.31 s at D = 6; in long monologues no change (en->es 6.82 vs 7.07, en->fr 6.65 vs 6.74, es->en
+    # and fr->en equal), and nearly every clause is sped up at either D (86-98 % at 6 s, 94-99 % at 4 s): what drifts
+    # in a monologue is the translated voice being ~1.45x the source, not D.
+    delay_s: float = 4.0
     max_speedup: float = 1.3
     min_gap_s: float = 0.15
     send_lead_s: float = 0.06  # send each 20 ms frame this much before it is due (network jitter)
